@@ -115,6 +115,17 @@ class TestOnToolEvent:
         assert state.segments[0].tool_end_offset == 4
         assert state.segments[2].tool_offset == 4
 
+    def test_preserves_answer_identity_before_tool_event(self) -> None:
+        state = SegmentState()
+        state.on_answer_delta("**Searching Hermes Configurations**\nI'm scanning files...")
+        assert len(state.segments) == 1
+        assert state.segments[0].type == "answer"
+        state.on_tool_event(1)
+        assert len(state.segments) == 2
+        assert state.segments[0].type == "answer"
+        assert state.segments[1].type == "tool"
+
+
 
 # ── finalize_segments ──
 

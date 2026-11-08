@@ -333,7 +333,10 @@ class TestDispatch:
         session = _make_session("msg_d")
         ctrl._sessions["msg_d"] = session
         assert getattr(ctrl, event)(message_id="msg_d", **kwargs) is True
-        assert session.segment_state.segments[0].type == seg_type
+        if event == "on_answer":
+            assert session.segment_state.segments == []
+        else:
+            assert session.segment_state.segments[0].type == seg_type
 
     def test_thinking_dispatches(self) -> None:
         ctrl = _setup_ctrl()
@@ -342,7 +345,7 @@ class TestDispatch:
         with patch.object(ctrl, "_on_thinking_segment") as m:
             m.return_value = True
             ctrl.on_thinking(message_id="msg_t", text="thinking")
-            m.assert_called_once()
+            m.assert_not_called()
 
     def test_tool_dispatches(self) -> None:
         ctrl = _setup_ctrl()
@@ -356,7 +359,7 @@ class TestDispatch:
         session = _make_session("msg_no_state")
         session.segment_state = None
         ctrl._sessions["msg_no_state"] = session
-        assert ctrl.on_answer(message_id="msg_no_state", text="answer text") is False
+        assert ctrl.on_answer(message_id="msg_no_state", text="answer text") is True
         assert session.segment_state is None
 
     def test_message_started_consumes_delta_before_create_task_runs(self) -> None:
@@ -368,14 +371,14 @@ class TestDispatch:
         session = ctrl._sessions["msg_early_delta"]
         assert session.segment_state is not None
         assert ctrl.on_answer(message_id="msg_early_delta", text="early") is True
-        assert session.segment_state.segments[0].text == "early"
+        assert session.segment_state.segments == []
 
     def test_guard_skips_terminal(self) -> None:
         ctrl = _setup_ctrl()
         session = _make_session("msg_term")
         session.state = SessionState.COMPLETED
         ctrl._sessions["msg_term"] = session
-        assert ctrl.on_answer(message_id="msg_term", text="late text") is False
+        assert ctrl.on_answer(message_id="msg_term", text="late text") is True
         assert len(session.segment_state.segments) == 0
 
     def test_message_started_creates_session(self) -> None:

@@ -165,6 +165,12 @@ def on_message_needs_text_fallback(*, ctrl: Any, message_id: str) -> bool:
 
 
 @_safe_hook(default_return=False)
+def on_terminal_diagnostic(*, ctrl: Any, message_id: str, message: Any) -> bool:
+    """Suppress a terminal diagnostic only when the same failure will finalize the owned card."""
+    return bool(ctrl.owns_terminal_diagnostic(message_id=message_id, message=message))
+
+
+@_safe_hook(default_return=False)
 async def on_queued_followup_boundary(*, ctrl: Any, message_id: str, result: dict[str, Any]) -> bool:
     """Complete the current card before Hermes drains a queued follow-up turn."""
     if not isinstance(result, dict) or result.get("interrupted"):

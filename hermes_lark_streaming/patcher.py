@@ -35,6 +35,7 @@ _HOOK_NAMES = [
     "ABORT",
     "INTERRUPT",
     "BG_DELIVER",
+    "STATUS",
 ]
 MARKERS: list[tuple[str, str]] = [(f"# {PREFIX}_{n}_BEGIN", f"# {PREFIX}_{n}_END") for n in _HOOK_NAMES]
 
@@ -52,6 +53,7 @@ MK_BACKGROUND_REVIEW, MK_BACKGROUND_REVIEW_END = MARKERS[10]
 MK_ABORT, MK_ABORT_END = MARKERS[11]
 MK_INTERRUPT, MK_INTERRUPT_END = MARKERS[12]
 MK_BG_DELIVER, MK_BG_DELIVER_END = MARKERS[13]
+MK_STATUS, MK_STATUS_END = MARKERS[14]
 
 _BACKUP_SUFFIX = ".hermes_lark.bak"
 
@@ -473,7 +475,7 @@ def _answer_hook(indent: str) -> str:
         [
             "try:",
             "    from hermes_lark_streaming.patch import on_answer_delta",
-            "    if (text and ctx._run_still_current()",
+            "    if (str(getattr(ctx.source.platform, 'value', ctx.source.platform)).lower() in ('feishu', 'lark') and ctx._run_still_current()",
             "            and on_answer_delta(message_id=ctx.event_message_id or '', text=text)):",
             "        return",
             "except Exception:",
@@ -490,7 +492,7 @@ def _thinking_hook(indent: str) -> str:
         [
             "try:",
             "    from hermes_lark_streaming.patch import on_thinking_delta",
-            "    if (text and not already_streamed and ctx._run_still_current()",
+            "    if (str(getattr(ctx.source.platform, 'value', ctx.source.platform)).lower() in ('feishu', 'lark') and ctx._run_still_current()",
             "            and on_thinking_delta(message_id=ctx.event_message_id or '', text=text)):",
             "        return",
             "except Exception:",
@@ -513,6 +515,24 @@ def _reasoning_hook(indent: str) -> str:
             "        except Exception:",
             "            pass",
             "agent.reasoning_callback = _reasoning_cb",
+        ],
+    )
+
+
+def _status_hook(indent: str) -> str:
+    return _make_hook(
+        indent,
+        MK_STATUS,
+        MK_STATUS_END,
+        [
+            "try:",
+            "    from hermes_lark_streaming.patch import on_terminal_diagnostic",
+            "    _lark_status_ctx = self._ctx",
+            "    if (str(getattr(_lark_status_ctx.source.platform, 'value', _lark_status_ctx.source.platform)).lower() in ('feishu', 'lark')",
+            "            and on_terminal_diagnostic(message_id=_lark_status_ctx.event_message_id or '', message=message)):",
+            "        return",
+            "except Exception:",
+            "    pass",
         ],
     )
 
@@ -928,6 +948,7 @@ class Patcher:
             MK_REASONING: self._paths["runner"],
             MK_BACKGROUND_REVIEW: self._paths["runner"],
             MK_BG_DELIVER: self._paths["turn"],
+            MK_STATUS: self._paths["runner"],
         }
 
     def _modular_sources(self) -> dict[str, tuple[ast.Module, list[str]]]:
@@ -993,6 +1014,7 @@ class Patcher:
             "bg_deliver": (
                 "turn", _find_line_site(turn_lines, "images, text_content = adapter.extract_images(response)", after=1)
             ),
+            "status": ("runner", _find_func_body(runner_tree, runner_lines, "_status_callback_sync")),
         }
 
     def _verify_modular_target(self) -> None:
@@ -1025,6 +1047,7 @@ class Patcher:
             "reasoning": _reasoning_hook,
             "background_review": _background_review_hook,
             "bg_deliver": _bg_deliver_hook,
+            "status": _status_hook,
         }
         pending: dict[str, list[tuple[int, str, str]]] = {name: [] for name in lines_by_module}
         for name, (module, location) in sites.items():
@@ -1056,6 +1079,7 @@ class Patcher:
             ("reasoning", "reasoning", _find_reasoning_site(tree, lines)),
             ("background_review", "background_review", _find_background_review_site(tree, lines)),
             ("bg_deliver", "bg_deliver", _find_bg_deliver_site(tree, lines)),
+            ("status", "status", _find_func_body(tree, lines, "_status_callback_sync")),
         ]
 
         sites: list[tuple[int, str, str]] = []
@@ -1083,6 +1107,7 @@ class Patcher:
             "reasoning": _reasoning_hook,
             "background_review": _background_review_hook,
             "bg_deliver": _bg_deliver_hook,
+            "status": _status_hook,
         }
         for idx, indent, fn_name in sites:
             hook = _HOOK_FNS[fn_name](indent)

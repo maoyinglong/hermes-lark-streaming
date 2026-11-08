@@ -19,10 +19,16 @@ from .feishu import (
 from .streaming.controller import StreamingController
 from .streaming.segments import SegmentType
 from .streaming.session import CardSession, SessionState
-from .streaming.text import strip_reasoning_tags
+
 
 _logger = logging.getLogger("hermes_lark_streaming")
 _CARD_CREATION_WAIT_SEC = 10.0
+_TERMINAL_DIAGNOSTIC_PREFIXES = (
+    "❌ Rate limited after ",
+    "❌ API failed after ",
+    "❌ Billing or credits exhausted",
+    "❌ Provider reported usage/credit exhaustion",
+)
 
 
 class StreamCardController(StreamingController):
@@ -154,17 +160,29 @@ class StreamCardController(StreamingController):
             self._text_fallback_aliases.pop(key, None)
         return True
 
+    def owns_terminal_diagnostic(self, *, message_id: str, message: Any) -> bool:
+        """Consume only terminal engine diagnostics duplicated by the final card payload.
+
+        ``DiagnosticText`` is a trusted engine classification.  Requiring both that
+        marker and an owned CardKit session avoids suppressing assistant text, command
+        output, other platforms, or warnings that are not repeated in ``final_response``.
+        """
+        if not self.enabled or message_id not in self._sessions:
+            return False
+        from gateway.warning_notifications import DiagnosticText
+
+        return isinstance(message, DiagnosticText) and str(message).strip().startswith(
+            _TERMINAL_DIAGNOSTIC_PREFIXES
+        )
+
     def on_thinking(self, *, message_id: str, text: str) -> bool:
         """思考内容增量."""
         if not self.enabled:
             return False
-        session = self._get_active_session(message_id)
-        if session is None or session.guard.should_skip("on_thinking"):
-            return False
-
-        if session.segment_state is None:
-            return False
-        return self._on_thinking_segment(session, text)
+        # This callback is interim assistant commentary, NOT native reasoning.
+        # Owning a turn means consuming it even after card failure/cancellation;
+        # False hands the exact same text to the gateway's independent sender.
+        return message_id in self._sessions
 
     def on_reasoning(self, *, message_id: str, text: str) -> bool:
         """Native model reasoning delta (incremental append)."""
@@ -196,9 +214,9 @@ class StreamCardController(StreamingController):
             return False
         session = self._get_active_session(message_id)
         if session is None or session.guard.should_skip("on_tool_update"):
-            return False
+            return message_id in self._sessions
         if session.segment_state is None:
-            return False
+            return True
 
         if status in ("running", "started", "tool.started"):
             session.tool_use.record_start(tool_name, detail)
@@ -218,19 +236,12 @@ class StreamCardController(StreamingController):
         """答案文本增量（流式）."""
         if not self.enabled:
             return False
-        session = self._get_active_session(message_id)
-        if session is None or session.guard.should_skip("on_answer"):
-            return False
-        if session.segment_state is None:
-            return False
-
-        answer_text = strip_reasoning_tags(text)
-        if not answer_text:
-            return False
-
-        session.segment_state.on_answer_delta(answer_text)
-        self._schedule_flush(session)
-        return True
+        # Hermes provides untyped deltas BEFORE it knows whether this generation
+        # ends in a tool call. No prefix/language heuristic can classify these
+        # safely. Consume provisional text; publish authoritative final_response
+        # at completion only. Tool/reasoning panels can still stream normally.
+        # Do not buffer: failed turns must never replay historical commentary.
+        return message_id in self._sessions
 
     def on_aborted(self, *, message_id: str) -> None:
         """用户 /stop 导致消息被中断."""
@@ -343,6 +354,8 @@ class StreamCardController(StreamingController):
         )
 
         res = await self._complete_session_wait(session)
+        if not res:
+            self._mark_text_fallback_needed(session)
         if res and session.card_msg_id and answer:
             self._cache_card_text(session.card_msg_id, answer)
         return res
@@ -520,12 +533,18 @@ class StreamCardController(StreamingController):
         tokens: dict | None,
         context: dict | None,
     ) -> None:
-        if answer and session.segment_state and not any(
-            seg.type == SegmentType.ANSWER for seg in session.segment_state.segments
-        ):
-            final_answer = strip_reasoning_tags(answer)
-            if final_answer:
-                session.segment_state.on_answer_delta(final_answer)
+        if session.segment_state:
+            # Final payload is authoritative, including English, quoted user
+            # text, code, JSON and errors. Never run commentary regexes here.
+            answers = [s for s in session.segment_state.segments if s.type == SegmentType.ANSWER]
+            if answers:
+                answers[0].text = answer
+                answers[0].dirty = True
+                for seg in answers[1:]:
+                    seg.text = ""
+                    seg.dirty = True
+            elif answer:
+                session.segment_state.on_answer_delta(answer)
 
         session.footer = {
             "duration": duration,
