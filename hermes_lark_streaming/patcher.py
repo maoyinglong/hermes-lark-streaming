@@ -793,7 +793,11 @@ class Patcher:
             "turn": gateway_dir / "run_turn.py",
             "runner": gateway_dir / "run_turn_runner.py",
         }
-        self._is_modular = all(path.is_file() for path in modular_paths.values())
+        if (gateway_dir / "run_turn_progress.py").is_file():
+            modular_paths["progress"] = gateway_dir / "run_turn_progress.py"
+        if (gateway_dir / "run_background.py").is_file():
+            modular_paths["background"] = gateway_dir / "run_background.py"
+        self._is_modular = all(path.is_file() for path in (gateway_dir / "run_inbound.py", gateway_dir / "run_turn.py", gateway_dir / "run_turn_runner.py"))
         self._paths: dict[str, Path] = modular_paths if self._is_modular else {"run": self.run_path}
 
     def is_patched(self) -> bool:
@@ -933,6 +937,8 @@ class Patcher:
                 _atomic_write(path, updated)
 
     def _modular_marker_paths(self) -> dict[str, Path]:
+        progress_target = self._paths.get("progress", self._paths["runner"])
+        bg_target = self._paths.get("background", self._paths["turn"])
         return {
             MK_NORMALIZE: self._paths["inbound"],
             MK_START: self._paths["turn"],
@@ -942,13 +948,13 @@ class Patcher:
             MK_FOLLOWUP_DELIVERY: self._paths["turn"],
             MK_ABORT: self._paths["turn"],
             MK_INTERRUPT: self._paths["turn"],
-            MK_TOOL: self._paths["runner"],
+            MK_TOOL: progress_target,
             MK_ANSWER: self._paths["runner"],
             MK_THINKING: self._paths["runner"],
             MK_REASONING: self._paths["runner"],
             MK_BACKGROUND_REVIEW: self._paths["runner"],
-            MK_BG_DELIVER: self._paths["turn"],
-            MK_STATUS: self._paths["runner"],
+            MK_BG_DELIVER: bg_target,
+            MK_STATUS: progress_target,
         }
 
     def _modular_sources(self) -> dict[str, tuple[ast.Module, list[str]]]:
@@ -966,11 +972,20 @@ class Patcher:
         inbound_tree, inbound_lines = sources["inbound"]
         turn_tree, turn_lines = sources["turn"]
         runner_tree, runner_lines = sources["runner"]
+
+        prog_mod = "progress" if "progress" in sources else "runner"
+        prog_tree, prog_lines = sources[prog_mod]
+
+        bg_mod = "background" if "background" in sources else "turn"
+        bg_tree, bg_lines = sources[bg_mod]
+
         return {
             "normalize": ("inbound", _find_source_site(inbound_tree, inbound_lines, "_hm_admit_event")),
             "start": ("turn", _find_func_body(turn_tree, turn_lines, "_handle_message_with_agent")),
             "complete": (
-                "turn", _find_line_site(turn_lines, "return await self._hmwa_deliver_turn_response(")
+                "turn",
+                _find_line_site(turn_lines, "return await self._deliver_turn_response_then_limit_offer(")
+                or _find_line_site(turn_lines, "return await self._hmwa_deliver_turn_response("),
             ),
             "followup_complete": ("turn", _find_line_site(turn_lines, "if not result.get(\"interrupted\"):")),
             "followup_result": (
@@ -993,12 +1008,16 @@ class Patcher:
                 "turn",
                 _find_line_site(turn_lines, "# Restart the typing indicator; the outer typing task may be stale."),
             ),
-            "tool": ("runner", _find_func_body(runner_tree, runner_lines, "progress_callback")),
+            "tool": (prog_mod, _find_func_body(prog_tree, prog_lines, "progress_callback")),
             "answer": ("runner", _find_line_site(runner_lines, "for sink in delta_sinks:")),
             "thinking": ("runner", _find_func_body(runner_tree, runner_lines, "interim_assistant_cb")),
             "reasoning": (
                 "runner",
                 _find_line_site(
+                    runner_lines,
+                    "agent.reasoning_config, agent.service_tier = reasoning_config, turn_route.get(\"service_tier\")",
+                )
+                or _find_line_site(
                     runner_lines,
                     "agent.reasoning_config, agent.service_tier = reasoning_config, runner._service_tier",
                 ),
@@ -1012,9 +1031,10 @@ class Patcher:
                 ),
             ),
             "bg_deliver": (
-                "turn", _find_line_site(turn_lines, "images, text_content = adapter.extract_images(response)", after=1)
+                bg_mod,
+                _find_line_site(bg_lines, "images, text_content = adapter.extract_images(response)", after=1),
             ),
-            "status": ("runner", _find_func_body(runner_tree, runner_lines, "_status_callback_sync")),
+            "status": (prog_mod, _find_func_body(prog_tree, prog_lines, "_status_callback_sync")),
         }
 
     def _verify_modular_target(self) -> None:

@@ -213,6 +213,16 @@ class StreamCardController(StreamingController):
         if not self.enabled:
             return False
         session = self._get_active_session(message_id)
+        if session is None:
+            mapped_id = self._interrupt_map.get(message_id)
+            if mapped_id:
+                session = self._get_active_session(mapped_id)
+        if session is None and self._sessions:
+            active_candidates = [s for s in self._sessions.values() if s and not s.state.is_terminal]
+            if len(active_candidates) == 1:
+                session = active_candidates[0]
+                self._sessions[message_id] = session
+                _logger.info("on_tool_update: auto-adopted orphan msg=%s to active session=%s", message_id[:12], session.message_id[:12])
         if session is None or session.guard.should_skip("on_tool_update"):
             return message_id in self._sessions
         if session.segment_state is None:
@@ -236,6 +246,10 @@ class StreamCardController(StreamingController):
         """答案文本增量（流式）."""
         if not self.enabled:
             return False
+        if message_id not in self._sessions and self._sessions:
+            active_candidates = [s for s in self._sessions.values() if s and not s.state.is_terminal]
+            if len(active_candidates) == 1:
+                self._sessions[message_id] = active_candidates[0]
         # Hermes provides untyped deltas BEFORE it knows whether this generation
         # ends in a tool call. No prefix/language heuristic can classify these
         # safely. Consume provisional text; publish authoritative final_response

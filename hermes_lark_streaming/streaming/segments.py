@@ -6,6 +6,8 @@ import time
 from enum import StrEnum
 
 
+
+
 class SegmentType(StrEnum):
     REASONING = "reasoning"
     ANSWER = "answer"
@@ -118,6 +120,7 @@ class SegmentState:
         """处理工具调用事件，同类型标记 dirty 否则新建 segment 并终结前序 tool segment."""
         if tool_step_count <= 0:
             return
+
         if self.segments and self.segments[-1].type == SegmentType.TOOL:
             self.segments[-1].dirty = True
             return

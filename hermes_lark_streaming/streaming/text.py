@@ -73,3 +73,31 @@ def _clean_reasoning_prefix(text: str) -> str:
         line.replace("_", "") if line.startswith("_") and line.endswith("_") else line for line in cleaned.split("\n")
     )
     return cleaned.strip()
+
+
+_PRE_TOOL_HEADING_RE = re.compile(
+    r"^\s*\*\*[A-Z][A-Za-z0-9_\-\.\:\'\` ]+\*\*",
+    re.MULTILINE,
+)
+
+
+def is_pre_tool_commentary(text: str) -> bool:
+    """Return True if text consists of model pre-tool commentary / monologue."""
+    if not text or not text.strip():
+        return False
+    trimmed = text.strip()
+    # Chinese text is user-facing conversation, never pre-tool monologue
+    if any("\u4e00" <= ch <= "\u9fff" for ch in trimmed):
+        return False
+    # Pattern A: starts with bold English step heading: **Searching...**, **Checking...**, etc.
+    if _PRE_TOOL_HEADING_RE.match(trimmed):
+        return True
+    # Pattern B: English commentary sentences typical of pre-tool narration
+    if re.match(
+        r"^(?:I'm|I am|I will|I'll|Let me|Let's|Checking|Searching|Reading|Inspecting|Running|Verifying|Analyzing|Examining|Locating|Investigating|Testing|Executing|Updating|Fixing|Reporting)\b",
+        trimmed,
+        re.I,
+    ):
+        return True
+    return False
+

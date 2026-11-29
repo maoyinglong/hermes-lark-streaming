@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from hermes_lark_streaming.streaming.text import (
     extract_thinking_content,
+    is_pre_tool_commentary,
     split_reasoning_text,
     strip_reasoning_tags,
 )
@@ -109,3 +110,19 @@ class TestStripReasoningTags:
     def test_reasoning_prefix_clears_all(self) -> None:
         result = strip_reasoning_tags("Reasoning:\nsome content")
         assert result.strip() == ""
+
+
+class TestIsPreToolCommentary:
+    def test_gemini_bold_step_headings_detected(self) -> None:
+        assert is_pre_tool_commentary("**Searching Hermes Configurations**\nI'm scanning...") is True
+        assert is_pre_tool_commentary("**Examining Hermes Model Configuration**") is True
+        assert is_pre_tool_commentary("**Reading Plugin Implementation**\nI am inspecting...") is True
+
+    def test_chinese_answers_not_commentary(self) -> None:
+        assert is_pre_tool_commentary("主人，配置已经更新完毕。") is False
+        assert is_pre_tool_commentary("**这是重点**\n下面是具体结论：") is False
+
+    def test_empty_or_whitespace_not_commentary(self) -> None:
+        assert is_pre_tool_commentary("") is False
+        assert is_pre_tool_commentary("   \n\t  ") is False
+
