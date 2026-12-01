@@ -61,40 +61,38 @@ def test_on_message_started_ignores_non_feishu_platform() -> None:
         ctrl._cleanup("feishu_123")
 
 
-def test_on_message_started_registers_anchor_alias_and_cleanup() -> None:
+def test_on_message_started_keeps_anchor_out_of_session_index() -> None:
     ctrl = StreamCardController()
     _enable(ctrl)
 
     with patch.object(ctrl, "_fire_and_forget", side_effect=lambda coro, loop: coro.close()):
-        ctrl.on_message_started(message_id="msg", chat_id="chat", anchor_id="quoted")
+        ctrl.on_message_started(message_id="msg", chat_id="chat", anchor_id="om_quoted")
 
     session = ctrl._sessions["msg"]
-    assert ctrl._sessions["quoted"] is session
-    assert session.anchor_id == "quoted"
+    assert set(ctrl._sessions) == {"msg"}
+    assert session.anchor_id == "om_quoted"
 
     ctrl._cleanup("msg")
 
     assert "msg" not in ctrl._sessions
-    assert "quoted" not in ctrl._sessions
+    assert "om_quoted" not in ctrl._sessions
 
 
-def test_consume_text_fallback_clears_anchor_alias() -> None:
+def test_consume_text_fallback_is_keyed_only_by_inbound_id() -> None:
     ctrl = StreamCardController()
     session = _make_session("msg")
-    session.anchor_id = "quoted"
+    session.set_anchor("om_quoted")
     ctrl._sessions["msg"] = session
-    ctrl._sessions["quoted"] = session
     ctrl._mark_text_fallback_needed(session)
     ctrl._cleanup("msg")
 
     assert ctrl.consume_text_fallback("msg") is True
 
     assert "msg" not in ctrl._text_fallback_needed
-    assert "quoted" not in ctrl._text_fallback_needed
-    assert ctrl._text_fallback_aliases == {}
+    assert "om_quoted" not in ctrl._text_fallback_needed
 
 
-def test_on_interrupted_uses_new_message_id_and_anchor_alias() -> None:
+def test_on_interrupted_uses_new_inbound_id_without_anchor_alias() -> None:
     ctrl = StreamCardController()
     _enable(ctrl)
 
@@ -104,12 +102,13 @@ def test_on_interrupted_uses_new_message_id_and_anchor_alias() -> None:
             old_message_id="old",
             new_message_id="new",
             chat_id="chat",
-            anchor_id="quoted",
+            anchor_id="om_quoted",
         )
 
     session = ctrl._sessions["new"]
-    assert ctrl._sessions["quoted"] is session
-    assert session.anchor_id == "quoted"
+    assert ctrl._sessions["new"] is session
+    assert session.anchor_id == "om_quoted"
+    assert "om_quoted" not in ctrl._sessions
     assert ctrl._interrupt_map["old"] == "new"
     assert ctrl._sessions["old"].state == SessionState.ABORTED
 
@@ -134,6 +133,29 @@ def test_prune_stale_sessions_ignores_none_key_and_prunes_valid_key() -> None:
     assert ctrl._sessions[None] is stale_session  # type: ignore[index]
     assert "msg" not in ctrl._sessions
     assert valid_stale_session.flush.completed
+
+
+def test_prune_stale_sessions_keeps_non_terminal_running_sessions() -> None:
+    ctrl = StreamCardController()
+    active_running = SimpleNamespace(
+        created_at=time.time() - ctrl._session_ttl - 1,
+        state=SimpleNamespace(is_terminal=False),
+        flush=_DummyFlush(),
+        image_resolver=None,
+    )
+    terminal_stale = SimpleNamespace(
+        created_at=time.time() - ctrl._session_ttl - 1,
+        state=SimpleNamespace(is_terminal=True),
+        flush=_DummyFlush(),
+        image_resolver=None,
+    )
+    ctrl._sessions["active"] = active_running  # type: ignore[assignment]
+    ctrl._sessions["terminal"] = terminal_stale  # type: ignore[assignment]
+
+    ctrl._prune_stale_sessions()
+
+    assert "active" in ctrl._sessions, "Active running sessions must not be pruned after card_duration_sec"
+    assert "terminal" not in ctrl._sessions, "Terminal sessions must be pruned after card_duration_sec"
 
 
 @pytest.mark.asyncio
@@ -181,13 +203,16 @@ def test_background_review_after_flush_not_deferred() -> None:
 def _make_session(msg_id: str = "msg_123") -> CardSession:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    return CardSession(msg_id, "chat_456", loop)
+    session = CardSession(msg_id, "chat_456", loop)
+    session.set_anchor("om_test_anchor")
+    return session
 
 
 def _mock_client() -> AsyncMock:
     client = AsyncMock(spec=FeishuClient)
     client.cardkit_create = AsyncMock(return_value="card_id_abc")
     client.reply_card_by_id = AsyncMock(return_value="msg_id_reply")
+    client.send_card_by_id_to_chat = AsyncMock(return_value="msg_id_send")
     client.cardkit_batch_update = AsyncMock()
     client.cardkit_stream_element = AsyncMock()
     client.cardkit_close_streaming = AsyncMock()
@@ -243,6 +268,34 @@ class TestAwaitedCompletion:
         assert "msg_timeout" not in ctrl._sessions
 
     @pytest.mark.asyncio
+    async def test_redirect_create_failure_is_consumed_once_by_old_completion_id(self) -> None:
+        ctrl = _setup_ctrl()
+        ctrl._client.cardkit_create = AsyncMock(
+            side_effect=FeishuAPIError("redirect create failed", code=230099)
+        )
+        old = CardSession("old", "chat", asyncio.get_running_loop())
+        old.state = SessionState.STREAMING
+        ctrl._sessions["old"] = old
+
+        with patch.object(ctrl, "_complete_session"):
+            ctrl.on_interrupted(
+                old_message_id="old",
+                new_message_id="new",
+                chat_id="chat",
+                anchor_id="om_new",
+            )
+        redirected = ctrl._sessions["new"]
+        assert redirected.create_task is not None
+        await redirected.create_task
+        assert redirected.state == SessionState.FAILED
+
+        assert await ctrl.on_completed_wait(message_id="old", answer="plain fallback") is False
+        assert ctrl.consume_text_fallback("old") is True
+        assert ctrl.consume_text_fallback("old") is False
+        assert ctrl.consume_text_fallback("new") is False
+        assert "new" not in ctrl._sessions
+
+    @pytest.mark.asyncio
     async def test_finalization_failure_yields_to_gateway(self) -> None:
         ctrl = _setup_ctrl()
         session = CardSession("msg_fail", "chat", asyncio.get_running_loop())
@@ -276,12 +329,12 @@ class TestAwaitedCompletion:
 async def test_create_card_replies_to_anchor_id() -> None:
     ctrl = _setup_ctrl()
     session = _make_session("msg")
-    session.anchor_id = "quoted"
+    session.set_anchor("om_quoted")
 
     await ctrl._do_create_card(session)
 
     ctrl._client.reply_card_by_id.assert_called_once()
-    assert ctrl._client.reply_card_by_id.call_args.args[0] == "quoted"
+    assert ctrl._client.reply_card_by_id.call_args.args[0] == "om_quoted"
 
 
 def _capture_split_calls(
@@ -307,6 +360,9 @@ def _capture_split_calls(
         client.cardkit_create = AsyncMock(side_effect=create_error)
     client.reply_card_by_id = AsyncMock(
         side_effect=lambda *a, **k: calls.append(("reply", "")) or next(message_iter)
+    )
+    client.send_card_by_id_to_chat = AsyncMock(
+        side_effect=lambda *a, **k: calls.append(("send", "")) or next(message_iter)
     )
     client.cardkit_close_streaming = AsyncMock(
         side_effect=lambda card_id, **k: calls.append(("close", card_id))

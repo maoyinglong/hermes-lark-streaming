@@ -16,6 +16,7 @@ from .feishu import (
     FeishuClient,
     FeishuClientConfig,
 )
+from .identity import real_feishu_reply_anchor, stable_inbound_id
 from .streaming.controller import StreamingController
 from .streaming.segments import SegmentType
 from .streaming.session import CardSession, SessionState
@@ -121,6 +122,7 @@ class StreamCardController(StreamingController):
             p = str(platform).lower()
             if "feishu" not in p and "lark" not in p:
                 return
+        message_id = stable_inbound_id(message_id)
         if not message_id:
             _logger.warning("on_message_started: missing message_id, chat=%s", chat_id[:12])
             return
@@ -134,18 +136,22 @@ class StreamCardController(StreamingController):
             _logger.warning("no event loop available, skipping: msg=%s", message_id[:12])
             return
         session = CardSession(message_id, chat_id, loop)
+        session.set_anchor(real_feishu_reply_anchor(anchor_id))
         self._sessions[message_id] = session
-        if anchor_id and anchor_id != message_id:
-            session.anchor_id = anchor_id
-            self._sessions[anchor_id] = session
-        _logger.info("session created: msg=%s chat=%s anchor=%s", message_id[:12], chat_id[:12], (anchor_id or "")[:12])
+        _logger.info(
+            "session created: msg=%s chat=%s anchor=%s",
+            message_id[:12],
+            chat_id[:12],
+            (session.anchor_id or "")[:12],
+        )
 
         session.create_task = self._fire_and_forget(self._do_create_card(session), loop)
 
-    def _mark_text_fallback_needed(self, session: CardSession) -> None:
-        keys = {session.message_id}
-        if session.anchor_id:
-            keys.add(session.anchor_id)
+    def _mark_text_fallback_needed(self, session: CardSession, *aliases: str) -> None:
+        keys = {session.message_id, *(alias for alias in aliases if alias)}
+        keys.update(key for key, value in self._interrupt_map.items() if value == session.message_id)
+        for key in tuple(keys):
+            keys.update(self._text_fallback_aliases.get(key, ()))
         self._text_fallback_needed.update(keys)
         for key in keys:
             self._text_fallback_aliases[key] = set(keys)
@@ -217,12 +223,6 @@ class StreamCardController(StreamingController):
             mapped_id = self._interrupt_map.get(message_id)
             if mapped_id:
                 session = self._get_active_session(mapped_id)
-        if session is None and self._sessions:
-            active_candidates = [s for s in self._sessions.values() if s and not s.state.is_terminal]
-            if len(active_candidates) == 1:
-                session = active_candidates[0]
-                self._sessions[message_id] = session
-                _logger.info("on_tool_update: auto-adopted orphan msg=%s to active session=%s", message_id[:12], session.message_id[:12])
         if session is None or session.guard.should_skip("on_tool_update"):
             return message_id in self._sessions
         if session.segment_state is None:
@@ -246,10 +246,6 @@ class StreamCardController(StreamingController):
         """答案文本增量（流式）."""
         if not self.enabled:
             return False
-        if message_id not in self._sessions and self._sessions:
-            active_candidates = [s for s in self._sessions.values() if s and not s.state.is_terminal]
-            if len(active_candidates) == 1:
-                self._sessions[message_id] = active_candidates[0]
         # Hermes provides untyped deltas BEFORE it knows whether this generation
         # ends in a tool call. No prefix/language heuristic can classify these
         # safely. Consume provisional text; publish authoritative final_response
@@ -296,17 +292,14 @@ class StreamCardController(StreamingController):
         if new_message_id not in self._sessions:
             loop = self._get_loop()
             if loop is not None:
-                reply_anchor_id = anchor_id if anchor_id and anchor_id != new_message_id else None
                 session = CardSession(new_message_id, chat_id, loop)
-                session.anchor_id = reply_anchor_id
+                session.set_anchor(real_feishu_reply_anchor(anchor_id))
                 self._sessions[new_message_id] = session
-                if reply_anchor_id:
-                    self._sessions[reply_anchor_id] = session
                 _logger.info(
                     "on_interrupted: create new msg=%s chat=%s anchor=%s",
                     new_message_id[:12],
                     chat_id[:12],
-                    (reply_anchor_id or new_message_id)[:12],
+                    (session.anchor_id or "")[:12],
                 )
                 session.create_task = self._fire_and_forget(self._do_create_card(session), loop)
 
@@ -328,6 +321,7 @@ class StreamCardController(StreamingController):
         """消息处理完成，并等待卡片真正收尾后返回是否已发送."""
         if not self.enabled:
             return False
+        requested_message_id = message_id
         session = self._completion_session(message_id)
         if session is None:
             return False
@@ -335,19 +329,19 @@ class StreamCardController(StreamingController):
 
         if not await self._wait_for_card_creation(session):
             _logger.info("on_completed_wait: msg=%s card creation not ready, yielding to gateway", message_id[:12])
-            self._mark_text_fallback_needed(session)
+            self._mark_text_fallback_needed(session, requested_message_id)
             self._cleanup(message_id)
             return False
 
         if session.state == SessionState.FAILED:
             _logger.info("on_completed_wait: msg=%s state=FAILED, yielding to gateway", message_id[:12])
-            self._mark_text_fallback_needed(session)
+            self._mark_text_fallback_needed(session, requested_message_id)
             self._cleanup(message_id)
             return False
 
         if not session.has_card:
             _logger.info("on_completed_wait: msg=%s has no card, yielding to gateway", message_id[:12])
-            self._mark_text_fallback_needed(session)
+            self._mark_text_fallback_needed(session, requested_message_id)
             self._cleanup(message_id)
             return False
 
@@ -369,7 +363,7 @@ class StreamCardController(StreamingController):
 
         res = await self._complete_session_wait(session)
         if not res:
-            self._mark_text_fallback_needed(session)
+            self._mark_text_fallback_needed(session, requested_message_id)
         if res and session.card_msg_id and answer:
             self._cache_card_text(session.card_msg_id, answer)
         return res
@@ -438,7 +432,7 @@ class StreamCardController(StreamingController):
                 chat_id,
                 preview,
                 content,
-                reply_to_message_id=reply_to_message_id,
+                reply_to_message_id=real_feishu_reply_anchor(reply_to_message_id),
             )
             _logger.info("background card delivered: chat=%s len=%d", chat_id[:12], len(content))
             return True
@@ -484,9 +478,6 @@ class StreamCardController(StreamingController):
         session = self._sessions.pop(message_id, None)
         if session is None:
             return
-        anchor = getattr(session, "anchor_id", None)
-        if anchor and self._sessions.get(anchor) is session:
-            del self._sessions[anchor]
         stale_keys = [k for k, v in self._interrupt_map.items() if v == message_id]
         for k in stale_keys:
             del self._interrupt_map[k]
@@ -507,7 +498,9 @@ class StreamCardController(StreamingController):
                 redirected_id[:12],
             )
             redirected = self._sessions.get(redirected_id)
-            if redirected is not None and not redirected.state.is_terminal:
+            if redirected is not None and (
+                not redirected.state.is_terminal or redirected.state == SessionState.FAILED
+            ):
                 return redirected
         return None
 
@@ -581,7 +574,20 @@ class StreamCardController(StreamingController):
 
     def _prune_stale_sessions(self) -> None:
         now = time.time()
-        stale = [mid for mid, s in self._sessions.items() if mid is not None and now - s.created_at > self._session_ttl]
+        stale = []
+        for mid, s in self._sessions.items():
+            if mid is None:
+                continue
+            is_term = getattr(getattr(s, "state", None), "is_terminal", True)
+            if not is_term:
+                # 运行中的长任务（长耗时编译、分析、测试等）严禁按 10 分钟卡片超时粗暴误杀
+                # 仅在超过 2 小时极端僵尸阈值时兜底清理
+                if now - s.created_at > 7200:
+                    stale.append(mid)
+            else:
+                # 仅对已达终态（COMPLETED / FAILED / ABORTED）的会话按 TTL 执行清理
+                if now - s.created_at > self._session_ttl:
+                    stale.append(mid)
         for mid in stale:
             _logger.warning("pruning stale session: msg=%s", mid[:12])
             self._cleanup(mid)
