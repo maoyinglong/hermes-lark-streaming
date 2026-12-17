@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import importlib.util
+import json
 import logging
 import os
 import re
@@ -36,6 +37,7 @@ _HOOK_NAMES = [
     "INTERRUPT",
     "BG_DELIVER",
     "STATUS",
+    "REDIRECT",
 ]
 MARKERS: list[tuple[str, str]] = [(f"# {PREFIX}_{n}_BEGIN", f"# {PREFIX}_{n}_END") for n in _HOOK_NAMES]
 
@@ -54,6 +56,7 @@ MK_ABORT, MK_ABORT_END = MARKERS[11]
 MK_INTERRUPT, MK_INTERRUPT_END = MARKERS[12]
 MK_BG_DELIVER, MK_BG_DELIVER_END = MARKERS[13]
 MK_STATUS, MK_STATUS_END = MARKERS[14]
+MK_REDIRECT, MK_REDIRECT_END = MARKERS[15]
 
 _BACKUP_SUFFIX = ".hermes_lark.bak"
 
@@ -71,6 +74,78 @@ def _valid_source(path: Path) -> Path | None:
 def _module_to_path(module_name: str) -> Path:
     """gateway.run → gateway/run.py."""
     return Path(*module_name.split(".")).with_suffix(".py")
+
+
+def _runtime_command_from_hermes_cli() -> list[str] | None:
+    """Return the installation-bound command published by the Hermes launcher."""
+    cli = shutil.which("hermes")
+    if cli is None:
+        return None
+    try:
+        result = subprocess.run(
+            [cli, "--print-runtime-command"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        _logger.debug("Hermes runtime command lookup failed", exc_info=True)
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        command = json.loads(result.stdout)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
+        return None
+    return command
+
+
+def _runtime_code_root_from_hermes_cli() -> Path | None:
+    """Resolve the exact code root used by the published Hermes launcher.
+
+    Published launchers use an isolated ``python -c`` bootstrap and insert their
+    owning source root into ``sys.path``.  Parsing that bootstrap avoids ambient
+    imports selecting an editable checkout instead of the serving installation.
+    """
+    command = _runtime_command_from_hermes_cli()
+    if command is None:
+        return None
+    candidates: list[Path] = []
+    for index, arg in enumerate(command[:-1]):
+        if arg != "-c":
+            continue
+        try:
+            tree = ast.parse(command[index + 1])
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or len(node.args) < 2:
+                continue
+            func = node.func
+            if not (
+                isinstance(func, ast.Attribute)
+                and func.attr == "insert"
+                and isinstance(func.value, ast.Attribute)
+                and func.value.attr == "path"
+                and isinstance(func.value.value, ast.Name)
+                and func.value.value.id == "sys"
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == 0
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+            ):
+                continue
+            root = Path(node.args[1].value).resolve()
+            if _valid_source(root / "gateway" / "run.py") is not None and root not in candidates:
+                candidates.append(root)
+    if len(candidates) > 1:
+        raise PatcherError(
+            "Hermes launcher reported multiple valid runtime code roots: "
+            + ", ".join(str(path) for path in candidates)
+        )
+    return candidates[0] if candidates else None
 
 
 # 候选代码根目录。生产默认 Home 下可能遗留旧 checkout；此时优先运行时
@@ -133,10 +208,16 @@ def _python_from_hermes_cli() -> Path | None:
 
 def hermes_python() -> Path | None:
     """定位 Hermes 的 Python: which hermes 优先, _code_roots 兜底."""
-    # 1. which hermes (覆盖所有官方安装方式，跨平台)
+    # 1. Published launcher boundary (sealed installs and source installs).
+    runtime_command = _runtime_command_from_hermes_cli()
+    if runtime_command:
+        runtime_python = Path(runtime_command[0])
+        if runtime_python.is_file():
+            return runtime_python
+    # 2. which hermes script inspection (older launchers).
     if py := _python_from_hermes_cli():
         return py
-    # 2. 兜底: 已知代码根下的 venv
+    # 3. 兜底: 已知代码根下的 venv
     for root in _code_roots():
         for parts in _VENV_PYTHONS:
             py = root.joinpath(*parts)
@@ -147,7 +228,10 @@ def hermes_python() -> Path | None:
 
 def hermes_install_dir() -> Path | None:
     """定位 Hermes 安装目录 (含 gateway/run.py): hermes_constants 优先, _code_roots 兜底."""
-    # 1. 用 Hermes Python 调用官方 API (single source of truth)
+    # 1. The published launcher owns the serving source tree.
+    if runtime_root := _runtime_code_root_from_hermes_cli():
+        return runtime_root
+    # 2. 用 Hermes Python调用官方 API (legacy launcher fallback)
     py = hermes_python()
     if py is not None:
         try:
@@ -165,12 +249,38 @@ def hermes_install_dir() -> Path | None:
                 install = home / "hermes-agent"
                 if install.exists():
                     return install
-    # 2. 兜底: _code_roots 里含 gateway/run.py 的那个
+    # 3. 兜底: only an unambiguous root is safe for a write target.
     rel = _module_to_path("gateway.run")
+    roots = _valid_code_roots(rel)
+    return roots[0] if len(roots) == 1 else None
+
+
+def _valid_code_roots(rel: Path | None = None) -> list[Path]:
+    rel = rel or _module_to_path("gateway.run")
+    roots: list[Path] = []
     for root in _code_roots():
-        if (root / rel).exists():
-            return root
-    return None
+        if _valid_source(root / rel) is None:
+            continue
+        resolved = root.resolve()
+        if resolved not in roots:
+            roots.append(resolved)
+    return roots
+
+
+def _default_code_root() -> Path:
+    if runtime_root := _runtime_code_root_from_hermes_cli():
+        return runtime_root
+    roots = _valid_code_roots()
+    if len(roots) == 1:
+        return roots[0]
+    if len(roots) > 1:
+        raise PatcherError(
+            "Ambiguous Hermes code roots: "
+            + ", ".join(str(path) for path in roots)
+            + ". Pass an explicit run_path/cron_path; refusing to select a write target."
+        )
+    candidates = _code_roots()
+    return candidates[0] if candidates else Path(".")
 
 
 def _resolve_module_path(module_name: str, roots: list[Path]) -> Path:
@@ -196,11 +306,11 @@ def _resolve_module_path(module_name: str, roots: list[Path]) -> Path:
 
 
 def _default_run_path() -> Path:
-    return _resolve_module_path("gateway.run", _code_roots())
+    return _default_code_root() / _module_to_path("gateway.run")
 
 
 def _default_cron_path() -> Path:
-    return _resolve_module_path("cron.scheduler", _code_roots())
+    return _default_code_root() / _module_to_path("cron.scheduler")
 
 
 MK_CRON_DELIVER = f"# {PREFIX}_CRON_DELIVER_BEGIN"
@@ -252,9 +362,13 @@ def _start_hook(indent: str) -> str:
             "    _lark_p = str(getattr(getattr(source, 'platform', None), 'value', None) or getattr(source, 'platform', '') or getattr(event, 'platform', '')).lower()",
             "    if 'feishu' in _lark_p or 'lark' in _lark_p:",
             "        from hermes_lark_streaming.patch import on_message_started",
+            "        from hermes_lark_streaming.identity import real_feishu_reply_anchor, stable_inbound_id, turn_session_id",
             "        import uuid as _lark_uuid",
-            "        _lark_anchor_id = self._reply_anchor_for_event(event)",
-            "        _lark_inbound_id = event.message_id or _lark_anchor_id or f'proactive_{_lark_uuid.uuid4().hex}'",
+            "        _lark_anchor_id = real_feishu_reply_anchor(self._reply_anchor_for_event(event))",
+            "        _lark_raw_inbound_id = stable_inbound_id(getattr(event, 'message_id', None)) or f'proactive_{_lark_uuid.uuid4().hex}'",
+            "        _lark_inbound_id = turn_session_id(source, _lark_raw_inbound_id)",
+            "        if not _lark_inbound_id:",
+            "            raise ValueError('missing Feishu/Lark turn ownership fields')",
             "        on_message_started(",
             "            message_id=_lark_inbound_id,",
             "            chat_id=source.chat_id,",
@@ -262,7 +376,7 @@ def _start_hook(indent: str) -> str:
             "            platform=_lark_p,",
             "        )",
             "        if not getattr(event, 'message_id', None):",
-            "            event.message_id = _lark_inbound_id",
+            "            event.message_id = _lark_raw_inbound_id",
             "except Exception:",
             "    pass",
         ],
@@ -279,7 +393,8 @@ def _complete_hook(indent: str) -> str:
             "    _lark_p = str(getattr(getattr(source, 'platform', None), 'value', None) or getattr(source, 'platform', '') or getattr(event, 'platform', '')).lower()",
             "    if 'feishu' in _lark_p or 'lark' in _lark_p:",
             "        from hermes_lark_streaming.patch import on_message_completed_wait, on_message_needs_text_fallback",
-            "        _lark_completion_id = agent_result.get('_hermes_lark_completion_id') or event.message_id",
+            "        from hermes_lark_streaming.identity import turn_session_id",
+            "        _lark_completion_id = agent_result.get('_hermes_lark_completion_id') or turn_session_id(source, getattr(event, 'message_id', None)) or ''",
             "        _lark_card_sent = await on_message_completed_wait(",
             "            message_id=_lark_completion_id,",
             "            answer=response,",
@@ -315,7 +430,8 @@ def _modular_complete_hook(indent: str) -> str:
             "    _lark_p = str(getattr(getattr(source, 'platform', None), 'value', None) or getattr(source, 'platform', '') or getattr(event, 'platform', '')).lower()",
             "    if 'feishu' in _lark_p or 'lark' in _lark_p:",
             "        from hermes_lark_streaming.patch import on_message_completed_wait, on_message_needs_text_fallback",
-            "        _lark_completion_id = agent_result.get('_hermes_lark_completion_id') or event.message_id",
+            "        from hermes_lark_streaming.identity import turn_session_id",
+            "        _lark_completion_id = agent_result.get('_hermes_lark_completion_id') or turn_session_id(source, getattr(event, 'message_id', None)) or ''",
             "        _lark_card_sent = await on_message_completed_wait(",
             "            message_id=_lark_completion_id,",
             "            answer=response,",
@@ -347,8 +463,11 @@ def _followup_complete_hook(indent: str) -> str:
         MK_FOLLOWUP_COMPLETE_END,
         [
             "try:",
-            "    from hermes_lark_streaming.patch import on_queued_followup_boundary",
-            "    await on_queued_followup_boundary(message_id=event_message_id, result=result)",
+            "    _lark_p = str(getattr(getattr(source, 'platform', None), 'value', None) or getattr(source, 'platform', '')).lower()",
+            "    if _lark_p in ('feishu', 'lark'):",
+            "        from hermes_lark_streaming.patch import on_queued_followup_boundary",
+            "        from hermes_lark_streaming.identity import turn_session_id",
+            "        await on_queued_followup_boundary(message_id=turn_session_id(source, event_message_id) or '', result=result)",
             "except Exception:",
             "    pass",
         ],
@@ -362,13 +481,16 @@ def _followup_result_hook(indent: str) -> str:
         MK_FOLLOWUP_RESULT_END,
         [
             "try:",
-            "    from hermes_lark_streaming.patch import on_queued_followup_result",
-            "    _lark_followup_completion_id = next_message_id or getattr(pending_event, 'message_id', None)",
-            "    if _lark_followup_completion_id:",
-            "        on_queued_followup_result(",
-            "            message_id=_lark_followup_completion_id,",
-            "            followup_result=followup_result,",
-            "        )",
+            "    _lark_p = str(getattr(getattr(next_source, 'platform', None), 'value', None) or getattr(next_source, 'platform', '')).lower()",
+            "    if _lark_p in ('feishu', 'lark'):",
+            "        from hermes_lark_streaming.patch import on_queued_followup_result",
+            "        from hermes_lark_streaming.identity import turn_session_id",
+            "        _lark_followup_completion_id = turn_session_id(next_source, getattr(pending_event, 'message_id', None))",
+            "        if _lark_followup_completion_id:",
+            "            on_queued_followup_result(",
+            "                message_id=_lark_followup_completion_id,",
+            "                followup_result=followup_result,",
+            "            )",
             "except Exception:",
             "    pass",
         ],
@@ -386,8 +508,9 @@ def _modular_followup_complete_hook(indent: str) -> str:
             "    _lark_p = str(getattr(getattr(turn_ctx.source, 'platform', None), 'value', None) or getattr(turn_ctx.source, 'platform', '')).lower()",
             "    if 'feishu' in _lark_p or 'lark' in _lark_p:",
             "        from hermes_lark_streaming.patch import on_queued_followup_boundary",
+            "        from hermes_lark_streaming.identity import stable_turn_session_id",
             "        await on_queued_followup_boundary(",
-            "            message_id=turn_ctx.inbound_message_id or turn_ctx.event_message_id or '',",
+            "            message_id=stable_turn_session_id(turn_ctx) or '',",
             "            result=result,",
             "        )",
             "except Exception:",
@@ -403,12 +526,16 @@ def _modular_followup_result_hook(indent: str) -> str:
         MK_FOLLOWUP_RESULT_END,
         [
             "try:",
-            "    from hermes_lark_streaming.patch import on_queued_followup_result",
-            "    if next_inbound_id:",
-            "        on_queued_followup_result(",
-            "            message_id=next_inbound_id,",
-            "            followup_result=followup_result,",
-            "        )",
+            "    _lark_p = str(getattr(getattr(next_source, 'platform', None), 'value', None) or getattr(next_source, 'platform', '')).lower()",
+            "    if _lark_p in ('feishu', 'lark'):",
+            "        from hermes_lark_streaming.patch import on_queued_followup_result",
+            "        from hermes_lark_streaming.identity import turn_session_id",
+            "        _lark_followup_completion_id = turn_session_id(next_source, next_inbound_id)",
+            "        if _lark_followup_completion_id:",
+            "            on_queued_followup_result(",
+            "                message_id=_lark_followup_completion_id,",
+            "                followup_result=followup_result,",
+            "            )",
             "except Exception:",
             "    pass",
         ],
@@ -422,7 +549,9 @@ def _modular_followup_delivery_hook(indent: str) -> str:
         MK_FOLLOWUP_DELIVERY,
         MK_FOLLOWUP_DELIVERY_END,
         [
-            "if isinstance(result, dict) and result.get('already_sent') and not result.get('failed'):",
+            "_lark_p = str(getattr(getattr(turn_ctx.source, 'platform', None), 'value', None) or getattr(turn_ctx.source, 'platform', '')).lower()",
+            "if (_lark_p in ('feishu', 'lark') and isinstance(result, dict)",
+            "        and result.get('already_sent') and not result.get('failed')):",
             "    _bg_cb = self._pop_post_delivery_callback(adapter, session_key, turn_ctx.run_generation)",
             "    if callable(_bg_cb):",
             "        with suppress(Exception):",
@@ -452,10 +581,12 @@ def _tool_hook(indent: str) -> str:
         [
             "ctx = self._ctx",
             "try:",
-            "    from hermes_lark_streaming.patch import on_tool_updated",
-            "    if ctx._run_still_current() and event_type in ('tool.started', 'tool.completed'):",
+            "    _lark_p = str(getattr(ctx.source.platform, 'value', ctx.source.platform)).lower()",
+            "    if _lark_p in ('feishu', 'lark') and ctx._run_still_current() and event_type in ('tool.started', 'tool.completed'):",
+            "        from hermes_lark_streaming.patch import on_tool_updated",
+            "        from hermes_lark_streaming.identity import stable_turn_session_id",
             "        if on_tool_updated(",
-            "            message_id=ctx.event_message_id or '',",
+            "            message_id=stable_turn_session_id(ctx) or '',",
             "            tool_name=tool_name or '',",
             "            status='started' if event_type == 'tool.started' else 'completed',",
             "            detail=preview or '',",
@@ -475,8 +606,9 @@ def _answer_hook(indent: str) -> str:
         [
             "try:",
             "    from hermes_lark_streaming.patch import on_answer_delta",
+            "    from hermes_lark_streaming.identity import stable_turn_session_id",
             "    if (str(getattr(ctx.source.platform, 'value', ctx.source.platform)).lower() in ('feishu', 'lark') and ctx._run_still_current()",
-            "            and on_answer_delta(message_id=ctx.event_message_id or '', text=text)):",
+            "            and on_answer_delta(message_id=stable_turn_session_id(ctx) or '', text=text)):",
             "        return",
             "except Exception:",
             "    pass",
@@ -492,8 +624,9 @@ def _thinking_hook(indent: str) -> str:
         [
             "try:",
             "    from hermes_lark_streaming.patch import on_thinking_delta",
+            "    from hermes_lark_streaming.identity import stable_turn_session_id",
             "    if (str(getattr(ctx.source.platform, 'value', ctx.source.platform)).lower() in ('feishu', 'lark') and ctx._run_still_current()",
-            "            and on_thinking_delta(message_id=ctx.event_message_id or '', text=text)):",
+            "            and on_thinking_delta(message_id=stable_turn_session_id(ctx) or '', text=text)):",
             "        return",
             "except Exception:",
             "    pass",
@@ -507,14 +640,16 @@ def _reasoning_hook(indent: str) -> str:
         MK_REASONING,
         MK_REASONING_END,
         [
-            "def _reasoning_cb(text):",
-            "    if text and ctx._run_still_current():",
-            "        try:",
-            "            from hermes_lark_streaming.patch import on_reasoning_delta",
-            "            on_reasoning_delta(message_id=ctx.event_message_id or '', text=text)",
-            "        except Exception:",
-            "            pass",
-            "agent.reasoning_callback = _reasoning_cb",
+            "if str(getattr(ctx.source.platform, 'value', ctx.source.platform)).lower() in ('feishu', 'lark'):",
+            "    def _reasoning_cb(text):",
+            "        if text and ctx._run_still_current():",
+            "            try:",
+            "                from hermes_lark_streaming.patch import on_reasoning_delta",
+            "                from hermes_lark_streaming.identity import stable_turn_session_id",
+            "                on_reasoning_delta(message_id=stable_turn_session_id(ctx) or '', text=text)",
+            "            except Exception:",
+            "                pass",
+            "    agent.reasoning_callback = _reasoning_cb",
         ],
     )
 
@@ -527,9 +662,10 @@ def _status_hook(indent: str) -> str:
         [
             "try:",
             "    from hermes_lark_streaming.patch import on_terminal_diagnostic",
+            "    from hermes_lark_streaming.identity import stable_turn_session_id",
             "    _lark_status_ctx = self._ctx",
             "    if (str(getattr(_lark_status_ctx.source.platform, 'value', _lark_status_ctx.source.platform)).lower() in ('feishu', 'lark')",
-            "            and on_terminal_diagnostic(message_id=_lark_status_ctx.event_message_id or '', message=message)):",
+            "            and on_terminal_diagnostic(message_id=stable_turn_session_id(_lark_status_ctx) or '', message=message)):",
             "        return",
             "except Exception:",
             "    pass",
@@ -544,17 +680,19 @@ def _background_review_hook(indent: str) -> str:
         MK_BACKGROUND_REVIEW_END,
         [
             "try:",
-            "    from hermes_lark_streaming.patch import on_background_review_message",
-            "    _lark_bg_review_sender = agent.background_review_callback",
-            "    def _lark_bg_review_callback(message):",
-            "        _lark_bg_review_deferred = on_background_review_message(",
-            "            message_id=ctx.event_message_id or '',",
-            "            text=message,",
-            "            sender=_lark_bg_review_sender,",
-            "        )",
-            "        if not _lark_bg_review_deferred:",
-            "            _lark_bg_review_sender(message)",
-            "    agent.background_review_callback = _lark_bg_review_callback",
+            "    if str(getattr(ctx.source.platform, 'value', ctx.source.platform)).lower() in ('feishu', 'lark'):",
+            "        from hermes_lark_streaming.patch import on_background_review_message",
+            "        from hermes_lark_streaming.identity import stable_turn_session_id",
+            "        _lark_bg_review_sender = agent.background_review_callback",
+            "        def _lark_bg_review_callback(message):",
+            "            _lark_bg_review_deferred = on_background_review_message(",
+            "                message_id=stable_turn_session_id(ctx) or '',",
+            "                text=message,",
+            "                sender=_lark_bg_review_sender,",
+            "            )",
+            "            if not _lark_bg_review_deferred:",
+            "                _lark_bg_review_sender(message)",
+            "        agent.background_review_callback = _lark_bg_review_callback",
             "except Exception:",
             "    pass",
         ],
@@ -571,7 +709,8 @@ def _abort_hook(indent: str) -> str:
             "    _lark_p = str(getattr(getattr(source, 'platform', None), 'value', None) or getattr(source, 'platform', '') or getattr(event, 'platform', '')).lower()",
             "    if 'feishu' in _lark_p or 'lark' in _lark_p:",
             "        from hermes_lark_streaming.patch import on_message_aborted",
-            "        on_message_aborted(message_id=event.message_id)",
+            "        from hermes_lark_streaming.identity import turn_session_id",
+            "        on_message_aborted(message_id=turn_session_id(source, getattr(event, 'message_id', None)) or '')",
             "except Exception:",
             "    pass",
         ],
@@ -590,17 +729,19 @@ def _interrupt_hook(indent: str) -> str:
             "        from hermes_lark_streaming.patch import (",
             "            on_message_aborted, on_message_interrupted, on_message_started,",
             "        )",
-            "        _lark_next_message_id = getattr(pending_event, 'message_id', None) or next_message_id",
-            "        _lark_next_anchor_id = next_message_id",
+            "        from hermes_lark_streaming.identity import real_feishu_reply_anchor, turn_session_id",
+            "        _lark_old_message_id = turn_session_id(source, event_message_id) or ''",
+            "        _lark_next_message_id = turn_session_id(next_source, getattr(pending_event, 'message_id', None))",
+            "        _lark_next_anchor_id = real_feishu_reply_anchor(next_message_id)",
             "        if was_interrupted and _lark_next_message_id:",
             "            on_message_interrupted(",
-            "                message_id=event_message_id,",
+            "                message_id=_lark_old_message_id,",
             "                new_message_id=_lark_next_message_id,",
             "                chat_id=source.chat_id,",
             "                anchor_id=_lark_next_anchor_id,",
             "            )",
             "        elif was_interrupted:",
-            "            on_message_aborted(message_id=event_message_id)",
+            "            on_message_aborted(message_id=_lark_old_message_id)",
             "        elif pending_event is not None and _lark_next_message_id:",
             "            on_message_started(",
             "                message_id=_lark_next_message_id,",
@@ -627,26 +768,67 @@ def _modular_interrupt_hook(indent: str) -> str:
             "        from hermes_lark_streaming.patch import (",
             "            on_message_aborted, on_message_interrupted, on_message_started,",
             "        )",
-            "        _lark_old_message_id = turn_ctx.inbound_message_id or turn_ctx.event_message_id or ''",
-            "        if result.get('interrupted') and next_inbound_id:",
+            "        from hermes_lark_streaming.identity import real_feishu_reply_anchor, stable_turn_session_id, turn_session_id",
+            "        _lark_old_message_id = stable_turn_session_id(turn_ctx) or ''",
+            "        _lark_next_message_id = turn_session_id(next_source, next_inbound_id)",
+            "        _lark_next_anchor_id = real_feishu_reply_anchor(next_message_id)",
+            "        if result.get('interrupted') and _lark_next_message_id:",
             "            on_message_interrupted(",
             "                message_id=_lark_old_message_id,",
-            "                new_message_id=next_inbound_id,",
+            "                new_message_id=_lark_next_message_id,",
             "                chat_id=next_source.chat_id,",
-            "                anchor_id=next_message_id,",
+            "                anchor_id=_lark_next_anchor_id,",
             "            )",
             "        elif result.get('interrupted'):",
             "            on_message_aborted(message_id=_lark_old_message_id)",
-            "        elif pending_event is not None and next_inbound_id:",
+            "        elif pending_event is not None and _lark_next_message_id:",
             "            on_message_started(",
-            "                message_id=next_inbound_id,",
+            "                message_id=_lark_next_message_id,",
             "                chat_id=next_source.chat_id,",
-            "                anchor_id=next_message_id,",
+            "                anchor_id=_lark_next_anchor_id,",
             "                platform=_lark_p,",
             "            )",
             "except Exception:",
             "    pass",
         ],
+    )
+
+
+def _redirect_hook(indent: str) -> str:
+    """Move CardKit ownership when Hermes redirects a live turn to a new event."""
+    return _make_hook(
+        indent,
+        MK_REDIRECT,
+        MK_REDIRECT_END,
+        [
+            "try:",
+            "    _lark_p = str(getattr(getattr(event.source, 'platform', None), 'value', None) or getattr(event.source, 'platform', '')).lower()",
+            "    if _lark_p in ('feishu', 'lark'):",
+            "        from hermes_lark_streaming.patch import on_message_interrupted",
+            "        from hermes_lark_streaming.identity import real_feishu_reply_anchor, stable_turn_session_id, turn_session_id",
+            "        _lark_old_message_id = stable_turn_session_id(turn.ctx)",
+            "        _lark_new_message_id = turn_session_id(event.source, getattr(event, 'message_id', None))",
+            "        if (_lark_old_message_id and _lark_new_message_id",
+            "                and _lark_old_message_id != _lark_new_message_id):",
+            "            on_message_interrupted(",
+            "                message_id=_lark_old_message_id,",
+            "                new_message_id=_lark_new_message_id,",
+            "                chat_id=event.source.chat_id,",
+            "                anchor_id=real_feishu_reply_anchor(self._reply_anchor_for_event(event)),",
+            "            )",
+            "except Exception:",
+            "    pass",
+        ],
+    )
+
+
+def _legacy_redirect_hook(indent: str) -> str:
+    """Keep a uniform marker set where old single-file Hermes has no live redirect lane."""
+    return _make_hook(
+        indent,
+        MK_REDIRECT,
+        MK_REDIRECT_END,
+        ["# Legacy run.py handles queued interruption through HERMES_LARK_INTERRUPT."],
     )
 
 
@@ -720,12 +902,13 @@ def _bg_deliver_hook(indent: str) -> str:
             "try:",
             "    if source.platform.value.lower() in ('feishu', 'lark') and response:",
             "        from hermes_lark_streaming.patch import on_background_deliver",
+            "        from hermes_lark_streaming.identity import real_feishu_reply_anchor",
             "        _bg_preview = prompt[:60] + ('...' if len(prompt) > 60 else '')",
             "        if await on_background_deliver(",
             "            chat_id=source.chat_id,",
             "            preview=_bg_preview,",
             "            content=text_content,",
-            "            reply_to_message_id=event_message_id,",
+            "            reply_to_message_id=real_feishu_reply_anchor(event_message_id),",
             "        ):",
             "            text_content = ''",
             "            if not images and not media_files:",
@@ -797,6 +980,8 @@ class Patcher:
             modular_paths["progress"] = gateway_dir / "run_turn_progress.py"
         if (gateway_dir / "run_background.py").is_file():
             modular_paths["background"] = gateway_dir / "run_background.py"
+        if (gateway_dir / "run_busy.py").is_file():
+            modular_paths["busy"] = gateway_dir / "run_busy.py"
         self._is_modular = all(path.is_file() for path in (gateway_dir / "run_inbound.py", gateway_dir / "run_turn.py", gateway_dir / "run_turn_runner.py"))
         self._paths: dict[str, Path] = modular_paths if self._is_modular else {"run": self.run_path}
 
@@ -813,15 +998,11 @@ class Patcher:
         return tuple(self._paths.values())
 
     def is_fully_patched(self) -> bool:
-        if not self._is_modular:
-            content = self.run_path.read_text(encoding="utf-8")
-            return all(begin in content and end in content for begin, end in self.MARKERS)
-        marker_paths = self._modular_marker_paths()
-        return all(
-            begin in marker_paths[begin].read_text(encoding="utf-8")
-            and end in marker_paths[begin].read_text(encoding="utf-8")
-            for begin, end in self.MARKERS
-        )
+        try:
+            snapshot = self._snapshot()
+            return snapshot == self._desired_contents(snapshot)
+        except (OSError, SyntaxError, PatcherError):
+            return False
 
     def verify_target(self) -> None:
         if self._is_modular:
@@ -879,62 +1060,109 @@ class Patcher:
             )
 
     def apply(self) -> None:
-        if self.is_fully_patched():
+        before = self._snapshot()
+        desired = self._desired_contents(before)
+        if desired == before:
             return
-
-        self.verify_target()
-        if self._is_modular:
-            if self.is_patched():
-                self._remove_all_blocks()
-            else:
-                self._backup()
-            for path, content in self._inject_modular_all().items():
-                _atomic_write(path, content)
-            return
-        content = self.run_path.read_text(encoding="utf-8")
-        if self.is_patched():
-            for begin, end in self.MARKERS:
-                content = _remove_block(content, begin, end)
-        else:
-            self._backup()
-        content = self._inject_all(content)
-        _atomic_write(self.run_path, content)
+        self._backup()
+        self._transactional_write(desired, before)
 
     def remove(self) -> None:
-        if self._is_modular:
-            self._remove_all_blocks()
+        before = self._snapshot()
+        desired = self._clean_contents(before)
+        if desired == before:
             return
-        content = self.run_path.read_text(encoding="utf-8")
-        if not any(begin in content for begin, _ in self.MARKERS):
-            return
-        for begin, end in self.MARKERS:
-            content = _remove_block(content, begin, end)
-        _atomic_write(self.run_path, content)
+        self._transactional_write(desired, before)
 
     def restore(self) -> None:
+        before = self._snapshot()
+        desired: dict[Path, str] = {}
         for path in self._paths.values():
             backup = path.with_suffix(path.suffix + _BACKUP_SUFFIX)
             if not backup.exists():
                 raise PatcherError(f"No backup found: {backup}")
         for path in self._paths.values():
             backup = path.with_suffix(path.suffix + _BACKUP_SUFFIX)
-            shutil.copy2(backup, path)
+            desired[path] = backup.read_text(encoding="utf-8")
+        self._transactional_write(desired, before)
 
     def _backup(self) -> None:
         for path in self._paths.values():
             backup = path.with_suffix(path.suffix + _BACKUP_SUFFIX)
-            if not backup.exists():
-                shutil.copy2(path, backup)
+            # ``apply`` calls this only when bytes will change.  Refreshing the
+            # backup makes restore a true rollback of this install/upgrade and
+            # preserves unrelated patches added since an older installation.
+            shutil.copy2(path, backup)
 
     def _remove_all_blocks(self) -> None:
         """Remove every known block from every concrete module (safe for partial installs)."""
-        for path in self._paths.values():
-            content = path.read_text(encoding="utf-8")
+        before = self._snapshot()
+        desired = self._clean_contents(before)
+        if desired != before:
+            self._transactional_write(desired, before)
+
+    def _snapshot(self) -> dict[Path, str]:
+        return {path: path.read_text(encoding="utf-8") for path in self._paths.values()}
+
+    def _clean_contents(self, contents: dict[Path, str]) -> dict[Path, str]:
+        """Remove only plugin-owned blocks, rejecting ambiguous/malformed installs."""
+        cleaned: dict[Path, str] = {}
+        for path, content in contents.items():
             updated = content
             for begin, end in self.MARKERS:
-                updated = _remove_block(updated, begin, end)
-            if updated != content:
-                _atomic_write(path, updated)
+                begin_count = updated.count(begin)
+                end_count = updated.count(end)
+                if begin_count != end_count or begin_count > 1:
+                    raise PatcherError(
+                        f"Malformed Hermes Lark marker block in {path}: {begin}={begin_count}, {end}={end_count}"
+                    )
+                if begin_count:
+                    updated = _remove_block(updated, begin, end)
+            # The production redirect hook predating patcher ownership kept this
+            # uniquely named helper assignment just outside its marker block.
+            updated = re.sub(
+                r"(?m)^[ \t]*_lark_old_msg_id = turn\.ctx\.inbound_message_id or turn\.ctx\.event_message_id or ''\r?\n",
+                "",
+                updated,
+                count=1,
+            )
+            ast.parse(updated, filename=str(path))
+            cleaned[path] = updated
+        return cleaned
+
+    def _desired_contents(self, contents: dict[Path, str]) -> dict[Path, str]:
+        cleaned = self._clean_contents(contents)
+        if self._is_modular:
+            self._verify_modular_target(cleaned)
+            desired = self._inject_modular_all(cleaned)
+        else:
+            self.verify_target()
+            desired = dict(cleaned)
+            desired[self.run_path] = self._inject_all(cleaned[self.run_path])
+        for path, content in desired.items():
+            ast.parse(content, filename=str(path))
+        return desired
+
+    @staticmethod
+    def _transactional_write(desired: dict[Path, str], before: dict[Path, str]) -> None:
+        changed = [path for path, content in desired.items() if before.get(path) != content]
+        written: list[Path] = []
+        try:
+            for path in changed:
+                _atomic_write(path, desired[path])
+                written.append(path)
+        except BaseException as exc:
+            rollback_errors: list[str] = []
+            for path in reversed(written):
+                try:
+                    _atomic_write(path, before[path])
+                except BaseException as rollback_exc:
+                    rollback_errors.append(f"{path}: {rollback_exc}")
+            if rollback_errors:
+                raise PatcherError(
+                    f"Gateway patch write failed ({exc}); rollback also failed: {'; '.join(rollback_errors)}"
+                ) from exc
+            raise
 
     def _modular_marker_paths(self) -> dict[str, Path]:
         progress_target = self._paths.get("progress", self._paths["runner"])
@@ -955,20 +1183,27 @@ class Patcher:
             MK_BACKGROUND_REVIEW: self._paths["runner"],
             MK_BG_DELIVER: bg_target,
             MK_STATUS: progress_target,
+            MK_REDIRECT: self._paths.get("busy", self._paths["turn"]),
         }
 
-    def _modular_sources(self) -> dict[str, tuple[ast.Module, list[str]]]:
+    def _modular_sources(
+        self,
+        contents: dict[Path, str] | None = None,
+    ) -> dict[str, tuple[ast.Module, list[str]]]:
         return {
             name: (
-                ast.parse(path.read_text(encoding="utf-8")),
-                path.read_text(encoding="utf-8").splitlines(keepends=True),
+                ast.parse((contents or {}).get(path, path.read_text(encoding="utf-8"))),
+                (contents or {}).get(path, path.read_text(encoding="utf-8")).splitlines(keepends=True),
             )
             for name, path in self._paths.items()
         }
 
-    def _modular_sites(self) -> dict[str, tuple[str, tuple[int, str] | None]]:
+    def _modular_sites(
+        self,
+        contents: dict[Path, str] | None = None,
+    ) -> dict[str, tuple[str, tuple[int, str] | None]]:
         """Locate v2026.9 module anchors by behavior, not their old run.py coordinates."""
-        sources = self._modular_sources()
+        sources = self._modular_sources(contents)
         inbound_tree, inbound_lines = sources["inbound"]
         turn_tree, turn_lines = sources["turn"]
         runner_tree, runner_lines = sources["runner"]
@@ -978,6 +1213,7 @@ class Patcher:
 
         bg_mod = "background" if "background" in sources else "turn"
         bg_tree, bg_lines = sources[bg_mod]
+        busy_source = sources.get("busy")
 
         return {
             "normalize": ("inbound", _find_source_site(inbound_tree, inbound_lines, "_hm_admit_event")),
@@ -1035,23 +1271,29 @@ class Patcher:
                 _find_line_site(bg_lines, "images, text_content = adapter.extract_images(response)", after=1),
             ),
             "status": (prog_mod, _find_func_body(prog_tree, prog_lines, "_status_callback_sync")),
+            "redirect": (
+                "busy" if busy_source is not None else "turn",
+                _find_redirect_site(*busy_source)
+                if busy_source is not None
+                else _find_line_site(turn_lines, "# Restart the typing indicator; the outer typing task may be stale."),
+            ),
         }
 
-    def _verify_modular_target(self) -> None:
+    def _verify_modular_target(self, contents: dict[Path, str] | None = None) -> None:
         missing = [str(path) for path in self._paths.values() if not path.is_file()]
         if missing:
             raise PatcherError(f"Missing Hermes modular gateway files: {', '.join(missing)}")
-        sites = self._modular_sites()
+        sites = self._modular_sites(contents)
         for name, (_, location) in sites.items():
             if location is None:
                 raise PatcherError(
                     f"Cannot find {name} anchor in Hermes modular gateway files — Hermes version may be incompatible"
                 )
 
-    def _inject_modular_all(self) -> dict[Path, str]:
-        sources = self._modular_sources()
+    def _inject_modular_all(self, contents: dict[Path, str] | None = None) -> dict[Path, str]:
+        sources = self._modular_sources(contents)
         lines_by_module = {name: lines for name, (_, lines) in sources.items()}
-        sites = self._modular_sites()
+        sites = self._modular_sites(contents)
         hook_fns = {
             "normalize": _feishu_normalize_hook,
             "start": _start_hook,
@@ -1068,6 +1310,7 @@ class Patcher:
             "background_review": _background_review_hook,
             "bg_deliver": _bg_deliver_hook,
             "status": _status_hook,
+            "redirect": _redirect_hook if "busy" in sources else _legacy_redirect_hook,
         }
         pending: dict[str, list[tuple[int, str, str]]] = {name: [] for name in lines_by_module}
         for name, (module, location) in sites.items():
@@ -1093,6 +1336,7 @@ class Patcher:
             ("followup_delivery", "followup_delivery", _find_followup_complete_site(tree, lines)),
             ("abort", "abort", _find_handler_abort(tree, lines)),
             ("interrupt", "interrupt", _find_interrupt_site(tree, lines)),
+            ("redirect", "redirect", _find_interrupt_site(tree, lines)),
             ("tool", "tool", _find_func_body(tree, lines, "progress_callback")),
             ("answer", "answer", _find_answer_delta_site(lines)),
             ("thinking", "thinking", _find_func_body(tree, lines, "_interim_assistant_cb")),
@@ -1128,6 +1372,7 @@ class Patcher:
             "background_review": _background_review_hook,
             "bg_deliver": _bg_deliver_hook,
             "status": _status_hook,
+            "redirect": _legacy_redirect_hook,
         }
         for idx, indent, fn_name in sites:
             hook = _HOOK_FNS[fn_name](indent)
@@ -1257,6 +1502,31 @@ def _find_interrupt_site(tree: ast.Module, lines: list[str]) -> tuple[int, str] 
     return None
 
 
+def _find_redirect_site(tree: ast.Module, lines: list[str]) -> tuple[int, str] | None:
+    """Find the pre-rebind point in ``_redirect_active_turn``.
+
+    The hook must observe ``turn.ctx.inbound_message_id`` before Hermes replaces it
+    with the redirect event's ID.
+    """
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) or node.name != "_redirect_active_turn":
+            continue
+        for child in ast.walk(node):
+            if not isinstance(child, (ast.Assign, ast.AnnAssign)):
+                continue
+            targets = child.targets if isinstance(child, ast.Assign) else [child.target]
+            if any(
+                isinstance(target, ast.Attribute)
+                and target.attr == "event_message_id"
+                and isinstance(target.value, ast.Attribute)
+                and target.value.attr == "ctx"
+                for target in targets
+            ):
+                index = child.lineno - 1
+                return index, _safe_indent(lines, index)
+    return None
+
+
 def _find_followup_complete_site(tree: ast.Module, lines: list[str]) -> tuple[int, str] | None:
     for i, line in enumerate(lines):
         if line.strip() == 'was_interrupted = result.get("interrupted")':
@@ -1331,7 +1601,9 @@ class CronPatcher:
         return self._target_path
 
     def verify_target(self) -> None:
-        content = self._target_path.read_text(encoding="utf-8")
+        self._verify_content(self._target_path.read_text(encoding="utf-8"))
+
+    def _verify_content(self, content: str) -> None:
         if self._is_modular:
             if "def _deliver_result(" not in content:
                 raise PatcherError("Cannot find _deliver_result in scheduler_delivery.py")
@@ -1352,11 +1624,15 @@ class CronPatcher:
             raise PatcherError("Cannot find 'cleaned_delivery_content' in scheduler.py")
 
     def apply(self) -> None:
-        if self.is_patched():
-            return
-        self.verify_target()
-        self._backup()
-        lines = self._target_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        before = self._target_path.read_text(encoding="utf-8")
+        if before.count(MK_CRON_DELIVER) != before.count(MK_CRON_DELIVER_END) or before.count(MK_CRON_DELIVER) > 1:
+            raise PatcherError(f"Malformed Hermes Lark cron marker block in {self._target_path}")
+        clean = _remove_block(before, MK_CRON_DELIVER, MK_CRON_DELIVER_END)
+        ast.parse(clean, filename=str(self._target_path))
+        # Verification is deliberately performed on every apply: marker presence
+        # alone does not prove that an old injected body matches this plugin.
+        self._verify_content(clean)
+        lines = clean.splitlines(keepends=True)
 
         inject_idx = None
         if self._is_modular:
@@ -1375,7 +1651,11 @@ class CronPatcher:
         indent = _safe_indent(lines, inject_idx)
         hook = _modular_cron_deliver_hook(indent) if self._is_modular else _cron_deliver_hook(indent)
         lines[inject_idx:inject_idx] = hook.splitlines(keepends=True)
-        _atomic_write(self._target_path, "".join(lines))
+        desired = "".join(lines)
+        ast.parse(desired, filename=str(self._target_path))
+        if desired != before:
+            self._backup()
+            _atomic_write(self._target_path, desired)
 
     def remove(self) -> None:
         content = self._target_path.read_text(encoding="utf-8")
@@ -1392,5 +1672,4 @@ class CronPatcher:
 
     def _backup(self) -> None:
         backup = self._target_path.with_suffix(self._target_path.suffix + _BACKUP_SUFFIX)
-        if not backup.exists():
-            shutil.copy2(self._target_path, backup)
+        shutil.copy2(self._target_path, backup)

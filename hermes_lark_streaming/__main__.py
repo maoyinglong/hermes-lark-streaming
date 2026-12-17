@@ -93,13 +93,16 @@ def _cmd_install() -> int:
         print("Patch applied successfully.")
 
     cron_patcher = _get_cron_patcher()
-    if cron_patcher is not None and not cron_patcher.is_patched():
-        try:
-            cron_patcher.verify_target()
-            cron_patcher.apply()
-            print("Cron hook applied.")
-        except Exception as e:
-            print(f"Cron hook skipped: {e}")
+    if cron_patcher is None:
+        print("Installation incomplete: cron delivery module not found or incompatible.")
+        return 1
+
+    try:
+        cron_patcher.apply()
+        print("Cron hook installed or upgraded.")
+    except Exception as e:
+        print(f"Installation incomplete: failed to patch cron delivery module: {e}")
+        return 1
 
     return 0
 

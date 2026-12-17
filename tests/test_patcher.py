@@ -16,6 +16,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import hermes_lark_streaming.__main__ as main_module
+import hermes_lark_streaming.patcher as patcher_module
 from hermes_lark_streaming.patcher import (
     MARKERS,
     MK_CRON_DELIVER,
@@ -39,7 +41,15 @@ def run_copy(tmp_path: Path) -> Path:
     src_dir = SOURCE_ROOT / "gateway"
     dst_dir = tmp_path / "gateway"
     dst_dir.mkdir()
-    for name in ("run.py", "run_inbound.py", "run_turn.py", "run_turn_runner.py"):
+    for name in (
+        "run.py",
+        "run_inbound.py",
+        "run_turn.py",
+        "run_turn_runner.py",
+        "run_turn_progress.py",
+        "run_background.py",
+        "run_busy.py",
+    ):
         src = src_dir / name
         if src.is_file():
             shutil.copy2(src, dst_dir / name)
@@ -53,7 +63,27 @@ def run_copy(tmp_path: Path) -> Path:
         content = path.read_text(encoding="utf-8")
         for begin, end in MARKERS:
             content = _remove_block(content, begin, end)
+        content = content.replace(
+            "            _lark_old_msg_id = turn.ctx.inbound_message_id or turn.ctx.event_message_id or ''\n",
+            "",
+        )
         path.write_text(content, encoding="utf-8")
+    return dst
+
+
+@pytest.fixture()
+def patched_production_copy(tmp_path: Path) -> Path:
+    """Copy the currently patched production core verbatim for upgrade tests."""
+    src_dir = SOURCE_ROOT / "gateway"
+    dst_dir = tmp_path / "gateway"
+    dst_dir.mkdir()
+    for src in src_dir.glob("run*.py"):
+        shutil.copy2(src, dst_dir / src.name)
+    dst = dst_dir / "run.py"
+    if not dst.is_file():
+        pytest.fail(f"Hermes gateway source not found under {src_dir}")
+    if not any(begin in path.read_text(encoding="utf-8") for path in dst_dir.glob("run*.py") for begin, _ in MARKERS):
+        pytest.fail("production gateway copy is not patched; upgrade regression would be invalid")
     return dst
 
 
@@ -105,6 +135,7 @@ def modular_gateway_copy(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
     inbound = gateway / "run_inbound.py"
     turn = gateway / "run_turn.py"
     runner = gateway / "run_turn_runner.py"
+    busy = gateway / "run_busy.py"
     scheduler = cron / "scheduler.py"
     delivery = cron / "scheduler_delivery.py"
     run.write_text("# Gateway assembly module\n", encoding="utf-8")
@@ -167,6 +198,9 @@ def modular_gateway_copy(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
                 ctx = self._ctx
                 return ctx
 
+            def _status_callback_sync(self, event_type, message):
+                return message
+
             def _setup_stream_consumer(self):
                 ctx = self._ctx
                 delta_sinks = []
@@ -183,6 +217,24 @@ def modular_gateway_copy(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
                 ctx = self._ctx
                 agent.reasoning_config, agent.service_tier = reasoning_config, runner._service_tier
                 agent.background_review_callback, bg_release = self._make_bg_review_callbacks()
+        """),
+        encoding="utf-8",
+    )
+    busy.write_text(
+        textwrap.dedent("""\
+        class GatewayBusySessionMixin:
+            def _redirect_active_turn(self, running_agent, text, session_key, event):
+                if not self._try_agent_verb(running_agent, "redirect", text, session_key, event=event):
+                    return False
+                turn = self._fold_into_running_turn(running_agent, session_key, event)
+                if turn is None:
+                    return True
+                anchor = self._reply_anchor_for_event(event)
+                inbound_id = str(event.message_id) if event.message_id else None
+                if turn.ctx is not None:
+                    turn.ctx.event_message_id = anchor
+                    turn.ctx.inbound_message_id = inbound_id
+                return True
         """),
         encoding="utf-8",
     )
@@ -380,33 +432,32 @@ class TestApplyRemove:
         assert "source = event.source\n        # HERMES_LARK_NORMALIZE_BEGIN" in content
         assert "on_feishu_normalize(" in content
         assert "on_message_started(" in content
-        assert "_lark_anchor_id = self._reply_anchor_for_event(event)" in content
+        assert "_lark_anchor_id = real_feishu_reply_anchor(self._reply_anchor_for_event(event))" in content
         assert "message_id=_lark_inbound_id" in content
         assert "anchor_id=_lark_anchor_id" in content
-        assert "_lark_old_message_id = turn_ctx.inbound_message_id or turn_ctx.event_message_id or ''" in content
-        assert "new_message_id=next_inbound_id" in content
-        assert "anchor_id=next_message_id" in content
+        assert "_lark_old_message_id = stable_turn_session_id(turn_ctx) or ''" in content
+        assert "new_message_id=_lark_next_message_id" in content
+        assert "anchor_id=_lark_next_anchor_id" in content
         assert "# HERMES_LARK_FOLLOWUP_COMPLETE_BEGIN" in content
-        assert "message_id=event_message_id" in content
-        assert "message_id=turn_ctx.inbound_message_id or turn_ctx.event_message_id or ''" in content
+        assert "message_id=stable_turn_session_id(turn_ctx) or ''" in content
         assert "# HERMES_LARK_FOLLOWUP_RESULT_BEGIN" in content
         assert "on_queued_followup_result(" in content
         assert "on_message_completed_wait(" in content
         assert "on_message_needs_text_fallback" in content
         assert "_lark_card_sent = await on_message_completed_wait(" in content
         assert "agent_result.pop('already_sent', None)" in content
-        assert "_lark_completion_id = agent_result.get('_hermes_lark_completion_id') or event.message_id" in content
+        assert "turn_session_id(source, getattr(event, 'message_id', None))" in content
         assert "message_id=_lark_completion_id" in content
         assert "ctx = self._ctx" in content
-        assert "message_id=ctx.event_message_id or ''" in content
-        assert "on_answer_delta(message_id=ctx.event_message_id or ''" in content
-        assert "on_thinking_delta(message_id=ctx.event_message_id or ''" in content
-        assert "on_reasoning_delta(message_id=ctx.event_message_id or ''" in content
+        assert "message_id=stable_turn_session_id(ctx) or ''" in content
+        assert "on_answer_delta(message_id=stable_turn_session_id(ctx) or ''" in content
+        assert "on_thinking_delta(message_id=stable_turn_session_id(ctx) or ''" in content
+        assert "on_reasoning_delta(message_id=stable_turn_session_id(ctx) or ''" in content
         assert "Hermes Lark tool hook failed" in content
         assert "on_background_deliver(" in content
         assert "_bg_preview = prompt[:60] + ('...' if len(prompt) > 60 else '')" in content
         assert "content=text_content" in content
-        assert "reply_to_message_id=event_message_id" in content
+        assert "reply_to_message_id=real_feishu_reply_anchor(event_message_id)" in content
         assert "if not images and not media_files:" in content
 
     def test_apply_idempotent(self, run_copy: Path) -> None:
@@ -430,6 +481,71 @@ class TestApplyRemove:
 
         assert upgraded.count(begin) == 1
         assert upgraded.count(end) == 1
+
+    def test_apply_upgrades_current_patched_production_copy_without_preclean(
+        self, patched_production_copy: Path
+    ) -> None:
+        patcher = _patcher(patched_production_copy)
+        busy = patched_production_copy.parent / "run_busy.py"
+        sentinel = "\n# THIRD_PARTY_PATCH_MUST_SURVIVE\n"
+        # The live source may already be migrated. Recreate the old binding in the fixture only.
+        content = busy.read_text(encoding="utf-8")
+        if '_lark_old_message_id = stable_turn_session_id(turn.ctx)' in content:
+            content = content.replace('_lark_old_message_id', '_lark_old_msg_id').replace(
+                '_lark_old_msg_id = stable_turn_session_id(turn.ctx)',
+                "_lark_old_msg_id = turn.ctx.inbound_message_id or turn.ctx.event_message_id or ''")
+        busy.write_text(content + sentinel, encoding="utf-8")
+        before = _gateway_snapshot(patcher)
+
+        assert "# HERMES_LARK_REDIRECT_BEGIN" in before[busy]
+        assert "_lark_old_msg_id = turn.ctx.inbound_message_id" in before[busy]
+
+        patcher.apply()
+        upgraded = _gateway_snapshot(patcher)
+
+        assert "stable_turn_session_id(turn.ctx)" in upgraded[busy]
+        assert "_lark_old_msg_id = turn.ctx.inbound_message_id" not in upgraded[busy]
+        assert sentinel.strip() in upgraded[busy]
+        for begin, end in MARKERS:
+            joined = "\n".join(upgraded.values())
+            assert joined.count(begin) == joined.count(end) == 1
+        for path, content in before.items():
+            backup = path.with_suffix(path.suffix + ".hermes_lark.bak")
+            assert backup.read_text(encoding="utf-8") == content
+
+        patcher.apply()
+        assert _gateway_snapshot(patcher) == upgraded
+
+        patcher.remove()
+        removed = _gateway_snapshot(patcher)
+        assert sentinel.strip() in removed[busy]
+        assert not any(begin in "\n".join(removed.values()) for begin, _ in MARKERS)
+
+        patcher.restore()
+        assert _gateway_snapshot(patcher) == before
+
+    def test_apply_rolls_back_all_modules_after_mid_transaction_failure(
+        self, modular_gateway_copy: tuple[Path, Path, Path, Path, Path]
+    ) -> None:
+        patcher = _patcher(modular_gateway_copy[0])
+        before = _gateway_snapshot(patcher)
+        real_atomic_write = patcher_module._atomic_write
+        calls = 0
+
+        def fail_second_write(path: Path, content: str) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("simulated transaction failure")
+            real_atomic_write(path, content)
+
+        with (
+            patch.object(patcher_module, "_atomic_write", side_effect=fail_second_write),
+            pytest.raises(OSError, match="simulated transaction failure"),
+        ):
+            patcher.apply()
+
+        assert _gateway_snapshot(patcher) == before
 
     def test_apply_hard_fails_when_injection_site_missing(self, run_copy: Path) -> None:
         patcher = _patcher(run_copy)
@@ -481,6 +597,8 @@ class TestLegacySingleFileLayout:
             async def _handle_message_with_agent(self, source, event):
                 async def progress_callback(event_type):
                     pass
+                def _status_callback_sync(event_type, message):
+                    pass
                 def _stream_delta_cb(text):
                     _stream_consumer.on_delta(text)
                 def _interim_assistant_cb(text):
@@ -509,7 +627,7 @@ class TestLegacySingleFileLayout:
             assert patched.count(begin) == patched.count(end) == 1
         assert "_stream_consumer.on_delta(text)" in patched
         assert "new_message_id=_lark_next_message_id" in patched
-        assert "on_queued_followup_boundary(message_id=event_message_id, result=result)" in patched
+        assert "on_queued_followup_boundary(message_id=turn_session_id(source, event_message_id) or '', result=result)" in patched
         patcher.apply()
         assert target.read_text(encoding="utf-8") == patched
         patcher.remove()
@@ -556,7 +674,7 @@ class TestModularGatewayPatcher:
         assert "# HERMES_LARK_NORMALIZE_BEGIN" in inbound.read_text(encoding="utf-8")
         turn_text = turn.read_text(encoding="utf-8")
         assert "# HERMES_LARK_FOLLOWUP_DELIVERY_BEGIN" in turn_text
-        assert "turn_ctx.inbound_message_id" in turn_text
+        assert "stable_turn_session_id(turn_ctx)" in turn_text
         runner_text = runner.read_text(encoding="utf-8")
         assert "on_answer_delta" in runner_text
         assert "on_reasoning_delta" in runner_text
@@ -737,6 +855,75 @@ class TestCronApplyRemove:
         cp.remove()
         cp.remove()
         assert delivery.read_text(encoding="utf-8") == original
+
+    def test_install_command_upgrades_legacy_cron_marker_and_is_idempotent(
+        self, scheduler_copy: Path
+    ) -> None:
+        cp = _cron_patcher(scheduler_copy)
+        cp.apply()
+        target = cp.target_path
+        lines = target.read_text(encoding="utf-8").splitlines(keepends=True)
+        begin = next(i for i, line in enumerate(lines) if line.strip() == MK_CRON_DELIVER)
+        end = next(i for i, line in enumerate(lines) if line.strip() == MK_CRON_DELIVER_END)
+        indent = lines[begin][: len(lines[begin]) - len(lines[begin].lstrip())]
+        lines[begin : end + 1] = [
+            f"{indent}{MK_CRON_DELIVER}\n",
+            f"{indent}# OLD_CRON_BODY\n",
+            f"{indent}{MK_CRON_DELIVER_END}\n",
+        ]
+        target.write_text("".join(lines), encoding="utf-8")
+
+        gateway = MagicMock()
+        gateway.is_fully_patched.return_value = True
+        with (
+            patch.object(main_module, "_get_patcher", return_value=gateway),
+            patch.object(main_module, "_get_cron_patcher", return_value=cp),
+        ):
+            assert main_module._cmd_install() == 0
+            upgraded = target.read_text(encoding="utf-8")
+            assert "OLD_CRON_BODY" not in upgraded
+            assert "on_cron_deliver(" in upgraded
+            assert main_module._cmd_install() == 0
+
+        assert target.read_text(encoding="utf-8") == upgraded
+
+    def test_install_command_fails_when_cron_patcher_is_none(self, capsys: pytest.CaptureFixture[str]) -> None:
+        gateway = MagicMock()
+        gateway.is_fully_patched.return_value = True
+        with (
+            patch.object(main_module, "_get_patcher", return_value=gateway),
+            patch.object(main_module, "_get_cron_patcher", return_value=None),
+        ):
+            ret = main_module._cmd_install()
+            assert ret == 1
+            captured = capsys.readouterr()
+            assert "Installation incomplete" in captured.out
+
+    def test_install_command_fails_when_cron_patcher_apply_raises(self, capsys: pytest.CaptureFixture[str]) -> None:
+        gateway = MagicMock()
+        gateway.is_fully_patched.return_value = True
+        failing_cron_patcher = MagicMock()
+        failing_cron_patcher.apply.side_effect = RuntimeError("disk write failed")
+        with (
+            patch.object(main_module, "_get_patcher", return_value=gateway),
+            patch.object(main_module, "_get_cron_patcher", return_value=failing_cron_patcher),
+        ):
+            ret = main_module._cmd_install()
+            assert ret == 1
+            captured = capsys.readouterr()
+            assert "Installation incomplete" in captured.out
+            assert "disk write failed" in captured.out
+
+    def test_install_command_succeeds_when_cron_patcher_succeeds(self, scheduler_copy: Path) -> None:
+        cp = _cron_patcher(scheduler_copy)
+        gateway = MagicMock()
+        gateway.is_fully_patched.return_value = True
+        with (
+            patch.object(main_module, "_get_patcher", return_value=gateway),
+            patch.object(main_module, "_get_cron_patcher", return_value=cp),
+        ):
+            ret = main_module._cmd_install()
+            assert ret == 0
 
 
 class TestCronBackupRestore:

@@ -51,6 +51,8 @@ class CardSession:
         "deferred_background_review_lock",
         "deferred_background_reviews",
         "element_count",
+        "progress_failures",
+        "progress_notice_at",
         "flush",
         "footer",
         "guard",
@@ -80,6 +82,8 @@ class CardSession:
         self.tool_use = ToolUseTracker()
         self.flush = FlushController(throttle_ms=CARDKIT_MS, loop=loop)
         self.footer: dict[str, Any] = {}
+        self.progress_failures = 0
+        self.progress_notice_at = float("-inf")
         self.sequence = 1
         self._loop = loop
         self.created_at = time.time()
@@ -88,7 +92,7 @@ class CardSession:
         self.deferred_background_review_lock = Lock()
 
         self.guard = UnavailableGuard(
-            reply_to_message_id=message_id,
+            reply_to_message_id=None,
             get_card_message_id=lambda: self.card_msg_id,
             on_terminate=self.mark_failed,
         )
@@ -106,6 +110,15 @@ class CardSession:
     def set_card(self, *, card_id: str, card_msg_id: str) -> None:
         self.card_id = card_id
         self.card_msg_id = card_msg_id
+
+    def set_anchor(self, anchor_id: str | None) -> None:
+        """Set the independently validated delivery anchor for this session."""
+        self.anchor_id = anchor_id
+        self.guard = UnavailableGuard(
+            reply_to_message_id=anchor_id,
+            get_card_message_id=lambda: self.card_msg_id,
+            on_terminate=self.mark_failed,
+        )
 
     def mark_failed(self) -> None:
         self.state = SessionState.FAILED

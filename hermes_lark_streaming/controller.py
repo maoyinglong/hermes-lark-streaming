@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import logging
 import threading
 import time
@@ -40,6 +41,8 @@ class StreamCardController(StreamingController):
         self._client: FeishuClient | None = None
         self._sessions: dict[str, CardSession] = {}
         self._interrupt_map: dict[str, str] = {}
+        self._delivered: OrderedDict[str, float] = OrderedDict()
+        self._completing: dict[str, asyncio.Task[bool]] = {}
         self._initialized = False
         self._init_lock = asyncio.Lock()
         self._session_ttl = self._cfg.card_duration_sec
@@ -126,7 +129,7 @@ class StreamCardController(StreamingController):
         if not message_id:
             _logger.warning("on_message_started: missing message_id, chat=%s", chat_id[:12])
             return
-        if message_id in self._sessions:
+        if message_id in self._sessions or self._recently_delivered(message_id):
             return
 
         self._prune_stale_sessions()
@@ -308,6 +311,12 @@ class StreamCardController(StreamingController):
             if val == old_message_id:
                 self._interrupt_map[key] = new_message_id
 
+    def _recently_delivered(self, key: str) -> bool:
+        cutoff = time.monotonic() - self._session_ttl
+        while self._delivered and next(iter(self._delivered.values())) <= cutoff:
+            self._delivered.popitem(last=False)
+        return key in self._delivered
+
     async def on_completed_wait(
         self,
         *,
@@ -321,27 +330,50 @@ class StreamCardController(StreamingController):
         """消息处理完成，并等待卡片真正收尾后返回是否已发送."""
         if not self.enabled:
             return False
-        requested_message_id = message_id
+        if self._recently_delivered(message_id):
+            return True
+        canonical = self._interrupt_map.get(message_id, message_id)
+        pending = self._completing.get(canonical)
+        if pending is not None:
+            return await asyncio.shield(pending)
         session = self._completion_session(message_id)
         if session is None:
             return False
-        message_id = session.message_id
+        aliases = tuple(k for k, v in self._interrupt_map.items() if v == session.message_id)
+        async def finish() -> bool:
+            try:
+                sent = await self._finish_card(session, aliases, answer, duration, model, tokens, context)
+                if sent:
+                    now = time.monotonic()
+                    for key in (session.message_id, *aliases):
+                        self._delivered[key] = now
+                        self._delivered.move_to_end(key)
+                    while len(self._delivered) > 2048:
+                        self._delivered.popitem(last=False)
+                return sent
+            finally:
+                self._completing.pop(session.message_id, None)
+        task = asyncio.create_task(finish())
+        self._completing[session.message_id] = task
+        return await task
 
+    async def _finish_card(self, session, aliases, answer, duration, model, tokens, context) -> bool:
+        message_id = session.message_id
         if not await self._wait_for_card_creation(session):
             _logger.info("on_completed_wait: msg=%s card creation not ready, yielding to gateway", message_id[:12])
-            self._mark_text_fallback_needed(session, requested_message_id)
+            self._mark_text_fallback_needed(session, *aliases)
             self._cleanup(message_id)
             return False
 
         if session.state == SessionState.FAILED:
             _logger.info("on_completed_wait: msg=%s state=FAILED, yielding to gateway", message_id[:12])
-            self._mark_text_fallback_needed(session, requested_message_id)
+            self._mark_text_fallback_needed(session, *aliases)
             self._cleanup(message_id)
             return False
 
         if not session.has_card:
             _logger.info("on_completed_wait: msg=%s has no card, yielding to gateway", message_id[:12])
-            self._mark_text_fallback_needed(session, requested_message_id)
+            self._mark_text_fallback_needed(session, *aliases)
             self._cleanup(message_id)
             return False
 
@@ -363,7 +395,7 @@ class StreamCardController(StreamingController):
 
         res = await self._complete_session_wait(session)
         if not res:
-            self._mark_text_fallback_needed(session, requested_message_id)
+            self._mark_text_fallback_needed(session, *aliases)
         if res and session.card_msg_id and answer:
             self._cache_card_text(session.card_msg_id, answer)
         return res
@@ -490,7 +522,7 @@ class StreamCardController(StreamingController):
         if session is not None and (not session.state.is_terminal or session.state == SessionState.FAILED):
             return session
 
-        redirected_id = self._interrupt_map.pop(message_id, None)
+        redirected_id = self._interrupt_map.get(message_id)
         if redirected_id is not None:
             _logger.info(
                 "on_completed: redirect msg=%s -> msg=%s",

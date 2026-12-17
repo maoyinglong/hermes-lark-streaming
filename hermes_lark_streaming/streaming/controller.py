@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+
+import httpx
 from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +21,7 @@ from ..feishu import (
     CARDKIT_STREAMING_CLOSED,
     FeishuAPIError,
 )
+from ..identity import real_feishu_reply_anchor
 from .diagnostics import compact_ids, extract_missing_element_id, segment_state_for_log, summarize_actions
 from .flush import CARDKIT_MS
 from .image import ImageResolver
@@ -71,6 +74,14 @@ class StreamingController:
     _cleanup: Callable[[str], None]
     _flush_deferred_background_reviews: Callable[[CardSession], None]
 
+    async def _deliver_session_card(self, session: CardSession, card_id: str) -> str:
+        """Reply only to a real Feishu message; otherwise create in the chat."""
+        assert self._client is not None
+        anchor_id = real_feishu_reply_anchor(session.anchor_id)
+        if anchor_id:
+            return await self._client.reply_card_by_id(anchor_id, card_id)
+        return await self._client.send_card_by_id_to_chat(session.chat_id, card_id)
+
     def _schedule_flush(self, session: CardSession) -> None:
         if session.state == SessionState.IDLE or session.state.is_terminal:
             return
@@ -95,6 +106,22 @@ class StreamingController:
         self._schedule_flush(session)
         return True
 
+    async def _progress_failure(self, session: CardSession) -> None:
+        if session.state.is_terminal or not self._client:
+            return
+        session.progress_failures += 1
+        now = asyncio.get_running_loop().time()
+        anchor = real_feishu_reply_anchor(session.anchor_id or session.card_msg_id)
+        if not anchor or session.progress_failures < 2 or now - session.progress_notice_at < 120:
+            return
+        session.progress_notice_at = now
+        steps = len(session.tool_use.build_display_steps())
+        text = "卡片更新暂时中断，任务仍在处理。" + (f"已记录 {steps} 个操作步骤。" if steps else "")
+        try:
+            await asyncio.wait_for(self._client.reply_progress(anchor, text), timeout=4)
+        except Exception:
+            _logger.warning("Feishu progress notice unavailable", exc_info=True)
+
     async def _do_create_card(self, session: CardSession) -> None:
         """创建只有 loading 的流式占位卡片."""
         if session.state != SessionState.IDLE:
@@ -107,7 +134,6 @@ class StreamingController:
             await self._ensure_init()
             assert self._client is not None
 
-            reply_to_message_id = session.anchor_id or session.message_id
             card = build_streaming_card_v2(
                 show_tool_use=False,
                 show_reasoning=False,
@@ -115,19 +141,23 @@ class StreamingController:
                 header_enabled=self._cfg.header_enabled,
                 text_size=self._cfg.body_text_size,
             )
-            card_id = await self._client.cardkit_create(card)
-            
-            # 若有明确的回复目标且非主动会话，则走 reply；若是主动/异步生成会话 (proactive_)，走独立卡片发送
-            if reply_to_message_id and not str(reply_to_message_id).startswith("proactive_"):
-                card_msg_id = await self._client.reply_card_by_id(
-                    reply_to_message_id,
-                    card_id,
-                )
-            else:
-                card_msg_id = await self._client.send_card_by_id_to_chat(
-                    session.chat_id,
-                    card_id,
-                )
+            # Retry creating the unposted entity only; never replay a visible send.
+            card_id = ""
+            for attempt in range(3):
+                try:
+                    card_id = await self._client.cardkit_create(card)
+                    break
+                except (httpx.TransportError, TimeoutError, ConnectionError):
+                    await self._progress_failure(session)
+                    if attempt == 2:
+                        raise
+                    await asyncio.sleep(1 + attempt)
+                    if session.state != SessionState.CREATING:
+                        return
+            if session.state != SessionState.CREATING:
+                return
+            card_msg_id = await self._deliver_session_card(session, card_id)
+            session.progress_failures = 0
             session.set_card(card_id=card_id, card_msg_id=card_msg_id)
             session.element_count = 1  # loading element
             session.flush.set_throttle(CARDKIT_MS)
@@ -155,7 +185,11 @@ class StreamingController:
             session.mark_failed()
         except Exception:
             _logger.exception("_do_create_card failed")
-            session.mark_failed()
+            if not session.state.is_terminal:
+                fallback = getattr(self, "_mark_text_fallback_needed", None)
+                if fallback:
+                    fallback(session)
+                session.mark_failed()
 
     async def _do_flush(self, session: CardSession) -> None:
         """幂等 flush：按 segment 顺序处理结构性变更，超阈值时拆卡."""
@@ -283,6 +317,8 @@ class StreamingController:
             return
 
         # ── 步骤 2: stream_element 刷脏文本 ──
+        streamed = False
+        failed = False
         for seg in segments[session.split_index:]:
             if not seg.created or not seg.dirty:
                 continue
@@ -322,8 +358,17 @@ class StreamingController:
                         sequence=session.sequence,
                     )
                     seg.dirty = False
+                else:
+                    continue
+                streamed = True
             except Exception as e:
+                failed = True
                 _logger.debug("CardKit stream element failed: %s el=%s", e, seg.el_id, exc_info=True)
+
+        if failed:
+            await self._progress_failure(session)
+        elif streamed or actions:
+            session.progress_failures = 0
 
     async def _do_batch_update(
         self,
@@ -411,7 +456,11 @@ class StreamingController:
                 exc_info=True,
             )
             self._handle_flush_error(e)
+            await self._progress_failure(session)
             return False
+        except Exception:
+            await self._progress_failure(session)
+            raise
         return True
 
     async def _maybe_rollover_tool_segment(
@@ -517,7 +566,7 @@ class StreamingController:
                 text_size=self._cfg.body_text_size,
             )
             new_card_id = await self._client.cardkit_create(card)
-            new_msg_id = await self._client.reply_card_by_id(session.anchor_id or session.message_id, new_card_id)
+            new_msg_id = await self._deliver_session_card(session, new_card_id)
         except Exception:
             _logger.warning(
                 "CardKit split fallback: create next card failed, continue on current card",

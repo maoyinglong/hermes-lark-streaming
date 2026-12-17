@@ -159,6 +159,14 @@ class FeishuClient:
         assert last_error is not None
         raise last_error
 
+    async def reply_progress(self, anchor: str, text: str) -> None:
+        body = (ReplyMessageRequestBody.builder().msg_type("text")
+                .content(self._dumps({"text": text})).uuid(uuid.uuid4().hex).build())
+        request = ReplyMessageRequest.builder().message_id(anchor).request_body(body).build()
+        im = self._client.im
+        assert im is not None
+        await self._checked_call("reply_progress", lambda: im.v1.message.areply(request))
+
     async def send_card_to_chat(
         self,
         chat_id: str,

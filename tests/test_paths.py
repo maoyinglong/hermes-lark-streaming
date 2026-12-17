@@ -19,6 +19,7 @@ from hermes_lark_streaming.patcher import (
     _default_run_path,
     _python_from_hermes_cli,
     _resolve_module_path,
+    _runtime_code_root_from_hermes_cli,
     hermes_install_dir,
     hermes_python,
 )
@@ -95,7 +96,69 @@ def test_default_path_respects_hermes_home(
     target.parent.mkdir(parents=True)
     target.write_text("# stub\n")
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(patcher_mod, "_runtime_code_root_from_hermes_cli", lambda: None)
+    monkeypatch.setattr(patcher_mod, "_code_roots", lambda: [tmp_path / "hermes-agent"])
     assert default_path() == target.resolve()  # type: ignore[operator]
+
+
+def test_default_patchers_follow_launcher_runtime_root_amid_multiple_importable_gateways(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Ambient workspace imports cannot redirect a default install away from launcher production."""
+    workspace = tmp_path / "workspace"
+    production = tmp_path / "production"
+    for root in (workspace, production):
+        (root / "gateway").mkdir(parents=True)
+        (root / "gateway" / "run.py").write_text("# gateway\n")
+        (root / "cron").mkdir()
+        (root / "cron" / "scheduler.py").write_text("# scheduler\n")
+
+    bootstrap = f"import sys; sys.path.insert(0, {str(production)!r})"
+    monkeypatch.setattr(
+        patcher_mod,
+        "_runtime_command_from_hermes_cli",
+        lambda: ["/runtime/python", "-I", "-c", bootstrap],
+    )
+    monkeypatch.setattr(patcher_mod, "_code_roots", lambda: [workspace, production])
+
+    assert _runtime_code_root_from_hermes_cli() == production.resolve()
+    assert Patcher().run_path == (production / "gateway" / "run.py").resolve()
+    assert CronPatcher().cron_path == (production / "cron" / "scheduler.py").resolve()
+    assert (workspace / "gateway" / "run.py").read_text() == "# gateway\n"
+    assert (production / "gateway" / "run.py").read_text() == "# gateway\n"
+
+
+def test_default_patcher_refuses_ambiguous_write_target_without_launcher_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    for root in (first, second):
+        (root / "gateway").mkdir(parents=True)
+        (root / "gateway" / "run.py").write_text(f"# {root.name}\n")
+    monkeypatch.setattr(patcher_mod, "_runtime_code_root_from_hermes_cli", lambda: None)
+    monkeypatch.setattr(patcher_mod, "_code_roots", lambda: [first, second])
+
+    with pytest.raises(PatcherError, match="Ambiguous Hermes code roots.*explicit run_path/cron_path"):
+        Patcher()
+
+    assert (first / "gateway" / "run.py").read_text() == "# first\n"
+    assert (second / "gateway" / "run.py").read_text() == "# second\n"
+
+
+def test_explicit_target_is_allowed_when_discovery_is_ambiguous(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    explicit = tmp_path / "explicit" / "gateway" / "run.py"
+    explicit.parent.mkdir(parents=True)
+    explicit.write_text("# explicit\n")
+    monkeypatch.setattr(
+        patcher_mod,
+        "_default_code_root",
+        lambda: (_ for _ in ()).throw(AssertionError("discovery must not run")),
+    )
+
+    assert Patcher(run_path=explicit).run_path == explicit
 
 
 @pytest.mark.parametrize(
