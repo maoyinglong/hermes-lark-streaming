@@ -169,7 +169,8 @@ def _turn_runner(
 
 
 @pytest.mark.asyncio
-async def test_internal_completion_joins_real_callbacks_by_stable_inbound_id(patched_turn_runner_class) -> None:
+@pytest.mark.parametrize("outcome,label", [({}, "已完成"), ({"failed": True}, "出错"), ({"error": "IP_NOT_ALLOWED"}, "出错"), ({"interrupted": True}, "已停止")])
+async def test_internal_completion_joins_real_callbacks_by_stable_inbound_id(patched_turn_runner_class, outcome, label) -> None:
     ctrl = _enabled_controller()
     event_id = ["completion", "proc_test", 123.5]
     inbound_id = str(event_id)
@@ -192,7 +193,11 @@ async def test_internal_completion_joins_real_callbacks_by_stable_inbound_id(pat
         assert session.tool_use.build_display_steps()[0]["name"] == "terminal"
         native.on_delta.assert_not_called()
 
-        result = await _compile_complete_callback()(source, event, {}, "final answer")
+        result = await _compile_complete_callback()(source, event, dict(outcome), "final answer")
+        rendered = str(ctrl._client.cardkit_update.await_args)
+        assert label in rendered and "final answer" in rendered
+        if outcome:
+            assert "已完成" not in rendered
 
     assert result["already_sent"] is True
     ctrl._client.reply_card_by_id.assert_not_awaited()

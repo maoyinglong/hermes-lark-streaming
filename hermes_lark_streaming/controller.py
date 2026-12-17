@@ -590,6 +590,7 @@ class StreamCardController(StreamingController):
             "model": model,
             **({"input_tokens": tokens.get("input_tokens")} if tokens else {}),
             **({"output_tokens": tokens.get("output_tokens")} if tokens else {}),
+            **({k: True for k in ("turn_failed", "turn_aborted") if (context or {}).get(k)}),
             **({"context_used": context.get("used_tokens")} if context else {}),
             **({"context_max": context.get("max_tokens")} if context else {}),
         }

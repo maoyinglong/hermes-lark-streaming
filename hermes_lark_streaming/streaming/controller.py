@@ -631,8 +631,9 @@ class StreamingController:
         session.flush.mark_completed()
 
         segment_state = session.segment_state
-        is_error = session.state == SessionState.FAILED
-        is_aborted = session.state == SessionState.ABORTED
+        outcome = session.footer or {}
+        is_error = session.state == SessionState.FAILED or bool(outcome.get("turn_failed"))
+        is_aborted = session.state == SessionState.ABORTED or bool(outcome.get("turn_aborted"))
         all_tool_steps = session.tool_use.build_display_steps()
 
         if segment_state is not None:
