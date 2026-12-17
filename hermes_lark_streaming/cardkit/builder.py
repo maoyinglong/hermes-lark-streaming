@@ -482,6 +482,8 @@ def build_complete_card(
             start = seg.tool_offset
             end = seg.tool_end_offset if seg.tool_end_offset else len(all_tool_steps)
             steps = all_tool_steps[start:end]
+            if is_aborted or is_error:
+                steps = [dict(s, status="interrupted") if s.get("status") == "running" else s for s in steps]
             if steps:
                 elements.append(_build_tool_panel(steps, expanded=panel_expanded, element_id=None))
         elif seg.type == SegmentType.ANSWER and seg.text:
@@ -491,7 +493,8 @@ def build_complete_card(
                 elements.append({"tag": "markdown", "content": chunk, "text_size": body_text_size})
 
     if not has_answer:
-        elements.append({"tag": "markdown", "content": _T["done"][0], "text_size": body_text_size})
+        empty = "本轮请求失败。" if is_error else "本轮已停止。" if is_aborted else _T["done"][0]
+        elements.append({"tag": "markdown", "content": empty, "text_size": body_text_size})
 
     if footer_enabled:
         elements.extend(
