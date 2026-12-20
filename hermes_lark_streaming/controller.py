@@ -25,6 +25,28 @@ from .streaming.session import CardSession, SessionState
 
 _logger = logging.getLogger("hermes_lark_streaming")
 _CARD_CREATION_WAIT_SEC = 10.0
+
+
+def _strip_media_for_card(text: str) -> str:
+    """Remove MEDIA:<path> directives from the answer shown inside a card.
+
+    The gateway extracts and uploads those files on the normal final-send
+    path; the streaming card path hands the raw final reply to the plugin, so
+    the ``MEDIA:/root/...`` lines otherwise remain visible in the card body.
+    Reuse the gateway's canonical display cleaner (same regex, same rules) and
+    fall back to a conservative line filter if the gateway module is absent.
+    """
+    if not text or "MEDIA:" not in text:
+        return text
+    try:
+        from gateway.platforms.base import BasePlatformAdapter
+
+        return BasePlatformAdapter.strip_media_directives_for_display(text)
+    except Exception:
+        lines = [line for line in text.splitlines() if not line.strip().startswith("MEDIA:")]
+        return "\n".join(lines).rstrip()
+
+
 _TERMINAL_DIAGNOSTIC_PREFIXES = (
     "❌ Rate limited after ",
     "❌ API failed after ",
@@ -572,6 +594,10 @@ class StreamCardController(StreamingController):
         tokens: dict | None,
         context: dict | None,
     ) -> None:
+        # The gateway uploads MEDIA:<path> files separately on the normal send
+        # path, but the card path receives the raw reply; without this the
+        # directive lines stay visible inside the card body.
+        answer = _strip_media_for_card(answer)
         if session.segment_state:
             # Final payload is authoritative, including English, quoted user
             # text, code, JSON and errors. Never run commentary regexes here.

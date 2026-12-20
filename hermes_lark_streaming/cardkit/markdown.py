@@ -16,6 +16,7 @@ __all__ = [
     "_normalize_indented_blockquotes",
     "_sanitize_math_symbols",
     "_split_long_text",
+    "_split_markdown_blocks",
     "_strip_invalid_image_keys",
     "optimize_markdown_style",
 ]
@@ -335,3 +336,38 @@ def _split_long_text(text: str, limit: int = _MAX_CHUNK_CHARS) -> list[str]:
     prose("".join(plain))
     flush()
     return chunks
+
+
+def _split_markdown_blocks(text: str) -> list[str]:
+    """Split Markdown into top-level blocks at blank lines outside fenced code.
+
+    Feishu CardKit's Markdown parser normalises blank lines around bullet
+    lists, so a paragraph after a list can be swallowed by the last list item
+    (e.g. ``- item**bold** text``). Emitting each top-level block as its own
+    markdown element keeps paragraphs/lists visually separate regardless.
+    Fenced code blocks are never split. Returns ``[text]`` when there is only
+    one block.
+    """
+    blocks: list[str] = []
+    cur: list[str] = []
+    fence_char: str | None = None
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if fence_char is not None:
+            cur.append(line)
+            if stripped.startswith(fence_char * 3):
+                fence_char = None
+            continue
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            fence_char = stripped[0]
+            cur.append(line)
+            continue
+        if not stripped:
+            if cur:
+                blocks.append("\n".join(cur))
+                cur = []
+            continue
+        cur.append(line)
+    if cur:
+        blocks.append("\n".join(cur))
+    return blocks or [text]

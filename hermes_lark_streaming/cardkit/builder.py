@@ -12,6 +12,7 @@ from .i18n import _LOCALES, _T, _i18n, _t
 from .markdown import (
     _downgrade_tables,
     _split_long_text,
+    _split_markdown_blocks,
     optimize_markdown_style,
 )
 
@@ -489,8 +490,9 @@ def build_complete_card(
         elif seg.type == SegmentType.ANSWER and seg.text:
             has_answer = True
             content = _downgrade_tables(optimize_markdown_style(seg.text))
-            for chunk in _split_long_text(content):
-                elements.append({"tag": "markdown", "content": chunk, "text_size": body_text_size})
+            for block in _split_markdown_blocks(content):
+                for chunk in _split_long_text(block):
+                    elements.append({"tag": "markdown", "content": chunk, "text_size": body_text_size})
 
     if not has_answer:
         empty = "本轮请求失败。" if is_error else "本轮已停止。" if is_aborted else _T["done"][0]
